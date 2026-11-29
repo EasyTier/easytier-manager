@@ -464,16 +464,23 @@ const handleSSH = async (ip: string) => {
   }
 }
 
+/** 直接启动 Xshell，由客户端处理认证。 */
 const handleXshell = async (ip: string) => {
   if (!ip || ip === '服务器') return
   try {
-    // 优先使用用户配置的路径
-    const xshellPath = easyTierStore.xshellPath || 'xshell'
-    // 使用 cmd /c start "" "路径" "参数" 的方式启动，可以规避 Tauri 的 Scoped command 限制
-    // start 命令的第一个双引号参数会被视为窗口标题，所以路径中有空格时，前面必须加一个空的双引号
-    await Command.create('cmd', ['/c', 'start', '', xshellPath, ip]).spawn()
+    await invoke('open_xshell', { host: ip, path: easyTierStore.xshellPath })
   } catch (e) {
-    ElMessage.error('无法启动 Xshell，请确保 Xshell 路径配置正确或已添加到系统 PATH 中。')
+    ElMessage.error(`无法启动 Xshell：${String(e)}`)
+  }
+}
+
+/** 在 NyaTerm 中打开所选节点，由客户端处理 SSH 认证。 */
+const handleNyaTerm = async (ip: string) => {
+  if (!ip || ip === '服务器') return
+  try {
+    await invoke('open_nyaterm', { host: ip, path: easyTierStore.nyaTermPath })
+  } catch (e) {
+    ElMessage.error(`无法启动 NyaTerm：${String(e)}`)
   }
 }
 
@@ -1415,6 +1422,12 @@ onDeactivated(() => {
                       <Link />
                     </el-icon>
                     Xshell 连接
+                  </el-dropdown-item>
+                  <el-dropdown-item :command="handleNyaTerm">
+                    <el-icon>
+                      <Link />
+                    </el-icon>
+                    NyaTerm 连接
                   </el-dropdown-item>
                 </el-dropdown-menu>
               </template>

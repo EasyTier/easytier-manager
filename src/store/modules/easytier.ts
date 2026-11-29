@@ -43,6 +43,8 @@ export const useEasyTierStore = defineStore(
     const refreshInterval = ref(3)
     // Xshell 路径
     const xshellPath = ref('')
+    // 系统协议不可用时使用的 NyaTerm 路径
+    const nyaTermPath = ref('')
     // 是否是首次加载（用于自动运行逻辑）
     const isFirstLoad = ref(true)
     // 锁定密码
@@ -400,6 +402,7 @@ export const useEasyTierStore = defineStore(
       autoRunConfigName,
       refreshInterval,
       xshellPath,
+      nyaTermPath,
       isFirstLoad,
       lockPassword,
       defaultFormData,

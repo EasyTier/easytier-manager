@@ -12,6 +12,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_log::{Target, TargetKind};
 use tauri_plugin_store::StoreExt;
 mod egress_ip;
+mod ssh_clients;
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -646,6 +647,8 @@ pub fn run() {
             start_core_macos,
             stop_core_macos,
             open_terminal_macos,
+            ssh_clients::open_nyaterm,
+            ssh_clients::open_xshell,
             list_core_processes,
             get_exe_directory,
             check_cold_start

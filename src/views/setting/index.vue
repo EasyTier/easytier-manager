@@ -687,6 +687,18 @@ usePageRefresh(async (first) => {
               >配置 Xshell 的完整执行路径，用于快速连接</span
             >
           </el-form-item>
+          <el-form-item v-if="isWindows || isMacos" label="NyaTerm 备用路径">
+            <el-input
+              v-model="easyTierStore.nyaTermPath"
+              :placeholder="
+                isMacos ? '例如: /Applications/NyaTerm.app' : '填写 NyaTerm.exe 的完整路径'
+              "
+              clearable
+            />
+            <span class="ml-10px text-12px text-[var(--el-text-color-secondary)]"
+              >优先使用 NyaTerm 协议；协议不可用时使用此路径，留空则查找标准安装位置。</span
+            >
+          </el-form-item>
           <el-form-item label="访问锁定密码">
             <div class="flex items-center gap-10px">
               <el-input
