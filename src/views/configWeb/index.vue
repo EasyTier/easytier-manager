@@ -38,9 +38,12 @@ import {
 import { attachConsole, error, info } from '@tauri-apps/plugin-log'
 import { ElMessageBox, ElNotification } from 'element-plus'
 import { cloneDeep } from 'lodash-es'
-import { onMounted, ref } from 'vue'
+import { ref } from 'vue'
+import { usePageRefresh } from '@/hooks/web/usePageRefresh'
 import FormConsole from './form-console.vue'
 import FormWeb from './form-web.vue'
+
+defineOptions({ name: 'UserWebConfig' })
 
 const { t } = useI18n()
 const easyTierStore = useEasyTierStore()
@@ -830,11 +833,11 @@ const stopConsoleServiceHandle = async (row: any) => {
 }
 // ---------- 自建控制台 结束-------------------
 
-onMounted(async () => {
-  // 启用 TargetKind::Webview 后，这个函数将把日志打印到浏览器控制台
-  attachConsole()
-  getWebList()
-  getConsoleList()
+usePageRefresh(async (first) => {
+  if (first) attachConsole()
+  if (!dialogVisible.value && !consoleDialogVisible.value) {
+    await Promise.all([getWebList(), getConsoleList()])
+  }
 })
 </script>
 

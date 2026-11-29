@@ -39,9 +39,12 @@ import {
   ElSelect
 } from 'element-plus'
 import { cloneDeep, template } from 'lodash-es'
-import { computed, onMounted, reactive, ref, unref } from 'vue'
+import { computed, reactive, ref, unref } from 'vue'
+import { usePageRefresh } from '@/hooks/web/usePageRefresh'
 import { measureMirrorLatency } from '@/utils'
 import NavigationSettings from './NavigationSettings.vue'
+
+defineOptions({ name: 'UserSetting' })
 
 const { t } = useI18n()
 const { getStorage, setStorage, clear: storageClear } = useStorage('localStorage')
@@ -407,7 +410,14 @@ const checkUpdate = async () => {
 //   // await setLogLevel(form.appLogLevel)
 // }
 
-onMounted(async () => {
+// 首次进入初始化设置；后续返回仅刷新可能改变的本地内核版本。
+usePageRefresh(async (first) => {
+  if (!first) {
+    const ver = await runEasyTierCli(['-V'])
+    if (typeof ver === 'string' && ver) form.coreVersion = ver
+    return
+  }
+
   // 加载配置列表，供自动运行选择使用
   if (easyTierStore.configList.length === 0) {
     try {

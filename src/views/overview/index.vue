@@ -13,8 +13,10 @@ import { sleep } from '@/utils/sysUtil'
 import { error, info } from '@tauri-apps/plugin-log'
 import dayjs from 'dayjs'
 import { ElMessage, ElNotification } from 'element-plus'
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, ref } from 'vue'
 import { useRouter } from 'vue-router'
+
+defineOptions({ name: 'NetworkOverview' })
 
 const { t } = useI18n()
 const router = useRouter()
@@ -38,8 +40,6 @@ const cliRoutes = ref<EasyTierCliRoute[]>([])
 /** 路由按配置筛选 */
 const routeFilterConfig = ref('')
 let pollTimer: ReturnType<typeof setTimeout> | null = null
-/** 防止 onMounted + onActivated 重复启动轮询 */
-let loopStarted = false
 
 /**
  * 展示用卡片数据：进程实例 + 状态缓存
@@ -185,16 +185,16 @@ const fetchInstanceStatus = async (inst: CoreProcessInstance, silent = true) => 
       runEasyTierCli(['-p', portal, '--output', 'json', 'node']),
       runEasyTierCli(['-p', portal, '--output', 'json', 'peer'])
     ])
-    if (nodeRes?.code === 403 || peerRes?.code === 403) {
+    if (!overviewActive.value) return
+    const nodeInfo = safeJsonParse(nodeRes, null)
+    let peerInfo = safeJsonParse(peerRes, null)
+    if (!nodeInfo || typeof nodeInfo !== 'object' || !Array.isArray(peerInfo)) {
       easyTierStore.setNetworkStatusCache(key, {
         loading: false,
         lastError: t('workplace.queryFailed')
       })
       return
     }
-    const nodeInfo = safeJsonParse(nodeRes, {})
-    let peerInfo = safeJsonParse(peerRes, [])
-    if (!Array.isArray(peerInfo)) peerInfo = []
     peerInfo = peerInfo.map((value: any) => {
       const row = { ...value }
       if (row.ipv4 && String(row.ipv4).includes('/')) {
@@ -226,14 +226,16 @@ const fetchInstanceStatus = async (inst: CoreProcessInstance, silent = true) => 
  * 拉取单个实例的 cli route 全量数据
  * 命令: easytier-cli -p <rpc> -o json route
  */
-const fetchInstanceRoutes = async (inst: CoreProcessInstance): Promise<EasyTierCliRoute[]> => {
+const fetchInstanceRoutes = async (
+  inst: CoreProcessInstance
+): Promise<EasyTierCliRoute[] | null> => {
   const portal = normalizeRpcPortal(inst.rpcPortal)
   try {
     // 固定使用 --output（与 node/peer 查询保持一致），避免 -o 失败后重试导致每轮两次 CLI 调用
     const res = await runEasyTierCli(['-p', portal, '--output', 'json', 'route'])
-    if (!res || res?.code === 403) return []
-    const parsed = safeJsonParse(res, [])
-    const rows = Array.isArray(parsed) ? parsed : []
+    if (!res || res?.code === 403) return null
+    const rows = safeJsonParse(res, null)
+    if (!Array.isArray(rows)) return null
     return rows.map((row: any) => ({
       ipv4: row.ipv4 ?? '',
       hostname: row.hostname ?? '',
@@ -252,7 +254,7 @@ const fetchInstanceRoutes = async (inst: CoreProcessInstance): Promise<EasyTierC
     }))
   } catch (e) {
     error(`拉取路由失败 ${inst.configFileName}: ${String(e)}`)
-    return []
+    return null
   }
 }
 
@@ -269,7 +271,15 @@ const refreshCliRoutes = async (list?: CoreProcessInstance[]) => {
       return
     }
     const parts = await Promise.all(targets.map((inst) => fetchInstanceRoutes(inst)))
-    const merged = parts.flat()
+    const failedConfigs = new Set(
+      targets.filter((_, index) => parts[index] === null).map((inst) => inst.configFileName)
+    )
+    const merged = parts.flatMap((part) => part ?? [])
+    if (failedConfigs.size > 0) {
+      for (const route of cliRoutes.value) {
+        if (route.configFileName && failedConfigs.has(route.configFileName)) merged.push(route)
+      }
+    }
     if (!isSameCliRouteList(cliRoutes.value, merged)) {
       cliRoutes.value = merged
     }
@@ -287,8 +297,7 @@ const refreshAll = async (options: { manual?: boolean; silent?: boolean } = {}) 
   const manual = options.manual === true
   const silent = options.silent !== false
 
-  if (!manual && silentRefreshing.value) return
-  if (manual && manualRefreshing.value) return
+  if (silentRefreshing.value || manualRefreshing.value) return
 
   if (manual) {
     manualRefreshing.value = true
@@ -298,6 +307,7 @@ const refreshAll = async (options: { manual?: boolean; silent?: boolean } = {}) 
 
   try {
     const list = await listRunningCoreInstances()
+    if (!overviewActive.value) return
     if (!isSameInstanceList(instances.value, list)) {
       instances.value = list
     }
@@ -354,12 +364,7 @@ const scheduleNext = () => {
  */
 const startOverviewLoop = async () => {
   overviewActive.value = true
-  if (loopStarted) {
-    await refreshAll({ silent: true, manual: false })
-    return
-  }
-  loopStarted = true
-  await refreshAll({ silent: false, manual: false })
+  await refreshAll({ silent: true })
   scheduleNext()
 }
 
@@ -368,7 +373,6 @@ const startOverviewLoop = async () => {
  */
 const stopOverviewLoop = () => {
   overviewActive.value = false
-  loopStarted = false
   if (pollTimer) {
     clearTimeout(pollTimer)
     pollTimer = null
@@ -442,26 +446,11 @@ const handleManualRefresh = async () => {
   await refreshAll({ manual: true, silent: false })
 }
 
-/** 切换到路由 Tab 时若尚未加载过，补一次 */
-watch(activeTab, (tab) => {
-  if (tab === 'routes' && !routesInitialLoaded.value) {
-    refreshCliRoutes()
-  }
-})
-
-onMounted(() => {
-  startOverviewLoop()
-})
-
 onActivated(() => {
   startOverviewLoop()
 })
 
 onDeactivated(() => {
-  stopOverviewLoop()
-})
-
-onUnmounted(() => {
   stopOverviewLoop()
 })
 </script>

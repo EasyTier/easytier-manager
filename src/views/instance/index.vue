@@ -11,7 +11,10 @@ import {
 import { listRunningCoreInstances, normalizeRpcPortal } from '@/utils/shellUtil'
 import { Refresh } from '@element-plus/icons-vue'
 import { ElMessageBox, ElNotification } from 'element-plus'
-import { computed, onActivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
+import { usePageRefresh } from '@/hooks/web/usePageRefresh'
+
+defineOptions({ name: 'InstanceManagement' })
 
 const { t } = useI18n()
 
@@ -30,22 +33,40 @@ const currentFileName = computed(
   () => currentInstance.value?.fileName || (currentInstance.value?.configFileName ?? '') + '.toml'
 )
 
+// 加载世代：实例列表或选中实例变化时递增，用于丢弃过期响应（等效于配置+portal+pid 目标标识）
+let loadEpoch = 0
+// 实例列表刷新的在途 Promise，快速连续触发时复用，避免重复发 CLI
+let pendingRefreshInstances: Promise<void> | null = null
+
 const refreshInstances = async () => {
-  instancesLoading.value = true
-  try {
-    instances.value = await listRunningCoreInstances()
-    if (
-      selectedConfigName.value &&
-      !instances.value.some((item) => item.configFileName === selectedConfigName.value)
-    ) {
-      selectedConfigName.value = ''
+  if (pendingRefreshInstances) return pendingRefreshInstances
+  pendingRefreshInstances = (async () => {
+    instancesLoading.value = true
+    try {
+      const nextInstances = await listRunningCoreInstances()
+      const selectedName = selectedConfigName.value
+      const nextName = nextInstances.some((item) => item.configFileName === selectedName)
+        ? selectedName
+        : (nextInstances[0]?.configFileName ?? '')
+      const previous = instances.value.find((item) => item.configFileName === selectedName)
+      const next = nextInstances.find((item) => item.configFileName === nextName)
+      if (previous?.pid !== next?.pid || previous?.rpcPortal !== next?.rpcPortal) loadEpoch++
+      instances.value = nextInstances
+      if (
+        selectedConfigName.value &&
+        !instances.value.some((item) => item.configFileName === selectedConfigName.value)
+      ) {
+        selectedConfigName.value = ''
+      }
+      if (!selectedConfigName.value && instances.value.length > 0) {
+        selectedConfigName.value = instances.value[0].configFileName
+      }
+    } finally {
+      instancesLoading.value = false
+      pendingRefreshInstances = null
     }
-    if (!selectedConfigName.value && instances.value.length > 0) {
-      selectedConfigName.value = instances.value[0].configFileName
-    }
-  } finally {
-    instancesLoading.value = false
-  }
+  })()
+  return pendingRefreshInstances
 }
 
 const notifyCliError = (error?: string) => {
@@ -76,13 +97,18 @@ const whitelistRaw = ref('')
 const whitelistTcpInput = ref('')
 const whitelistUdpInput = ref('')
 const whitelistLoading = ref(false)
+/** 最后一次加载成功的白名单值，用于区分用户草稿是否被编辑过 */
+const whitelistLastLoaded = ref({ tcp: '', udp: '' })
 
-const loadWhitelist = async () => {
-  whitelistLoading.value = true
+const loadWhitelist = async (background = false, epoch = loadEpoch) => {
+  // 后台刷新不置 loading，避免遮挡缓存内容
+  if (!background) whitelistLoading.value = true
   try {
     const res = await cliJson(['-p', currentPortal.value, '-o', 'json', 'whitelist', 'show'])
+    // 世代已变化（实例切换/列表刷新）则丢弃过期响应，避免旧实例数据覆盖新实例
+    if (epoch !== loadEpoch) return
     if (!res.ok) {
-      notifyCliError(res.error)
+      if (!background) notifyCliError(res.error)
       return
     }
     const data = res.data
@@ -90,8 +116,17 @@ const loadWhitelist = async () => {
       const tcp = Array.isArray(data.tcp) ? joinPortList(data.tcp) : undefined
       const udp = Array.isArray(data.udp) ? joinPortList(data.udp) : undefined
       if (tcp !== undefined || udp !== undefined) {
-        whitelistTcpInput.value = tcp ?? ''
-        whitelistUdpInput.value = udp ?? ''
+        const prev = whitelistLastLoaded.value
+        whitelistLastLoaded.value = { tcp: tcp ?? '', udp: udp ?? '' }
+        if (!background) {
+          // 前台刷新总是覆盖输入
+          whitelistTcpInput.value = tcp ?? ''
+          whitelistUdpInput.value = udp ?? ''
+        } else {
+          // 后台刷新仅覆盖未被用户编辑过的输入（与上次加载值一致），保留草稿
+          if (whitelistTcpInput.value === prev.tcp) whitelistTcpInput.value = tcp ?? ''
+          if (whitelistUdpInput.value === prev.udp) whitelistUdpInput.value = udp ?? ''
+        }
         whitelistRaw.value = ''
       } else {
         whitelistRaw.value = res.output
@@ -100,7 +135,7 @@ const loadWhitelist = async () => {
       whitelistRaw.value = res.output
     }
   } finally {
-    whitelistLoading.value = false
+    if (!background) whitelistLoading.value = false
   }
 }
 
@@ -163,12 +198,14 @@ const portForwardRaw = ref('')
 const portForwardLoading = ref(false)
 const portForwardForm = ref({ proto: 'tcp', bind_addr: '', dst_addr: '' })
 
-const loadPortForward = async () => {
-  portForwardLoading.value = true
+const loadPortForward = async (background = false, epoch = loadEpoch) => {
+  if (!background) portForwardLoading.value = true
   try {
     const res = await cliJson(['-p', currentPortal.value, '-o', 'json', 'port-forward', 'list'])
+    // 世代已变化则丢弃过期响应
+    if (epoch !== loadEpoch) return
     if (!res.ok) {
-      notifyCliError(res.error)
+      if (!background) notifyCliError(res.error)
       return
     }
     const data = res.data
@@ -185,7 +222,7 @@ const loadPortForward = async () => {
       portForwardRaw.value = res.output
     }
   } finally {
-    portForwardLoading.value = false
+    if (!background) portForwardLoading.value = false
   }
 }
 
@@ -291,12 +328,14 @@ const connectorStatusType = (status?: number): 'success' | 'warning' | 'danger' 
   }
 }
 
-const loadConnectors = async () => {
-  connectorLoading.value = true
+const loadConnectors = async (background = false, epoch = loadEpoch) => {
+  if (!background) connectorLoading.value = true
   try {
     const res = await cliJson(['-p', currentPortal.value, '-o', 'json', 'connector', 'list'])
+    // 世代已变化则丢弃过期响应
+    if (epoch !== loadEpoch) return
     if (!res.ok) {
-      notifyCliError(res.error)
+      if (!background) notifyCliError(res.error)
       return
     }
     const data = res.data
@@ -318,7 +357,7 @@ const loadConnectors = async () => {
       connectorRaw.value = res.output
     }
   } finally {
-    connectorLoading.value = false
+    if (!background) connectorLoading.value = false
   }
 }
 
@@ -376,17 +415,19 @@ const credentialForm = ref({
 })
 const revokeIdInput = ref('')
 
-const loadCredentials = async () => {
-  credentialLoading.value = true
+const loadCredentials = async (background = false, epoch = loadEpoch) => {
+  if (!background) credentialLoading.value = true
   try {
     const res = await cliJson(['-p', currentPortal.value, '-o', 'json', 'credential', 'list'])
+    // 世代已变化则丢弃过期响应
+    if (epoch !== loadEpoch) return
     if (!res.ok) {
-      notifyCliError(res.error)
+      if (!background) notifyCliError(res.error)
       return
     }
     credentialRaw.value = res.data !== undefined ? JSON.stringify(res.data, null, 2) : res.output
   } finally {
-    credentialLoading.value = false
+    if (!background) credentialLoading.value = false
   }
 }
 
@@ -439,6 +480,8 @@ const revokeCredential = async () => {
 const loggerRaw = ref('')
 const loggerLoading = ref(false)
 const loggerLevel = ref('')
+/** 最后一次加载成功的日志级别，用于区分用户是否改动了下拉 */
+const loggerLastLoaded = ref('')
 /** 日志级别名称，顺序与 easytier-cli 的 LogLevel 枚举一致（0=disabled … 5=trace） */
 const loggerLevels = ['disabled', 'error', 'warning', 'info', 'debug', 'trace']
 
@@ -461,12 +504,14 @@ const normalizeLoggerLevel = (raw: any): string => {
   return loggerLevels.includes(str) ? str : ''
 }
 
-const loadLogger = async () => {
-  loggerLoading.value = true
+const loadLogger = async (background = false, epoch = loadEpoch) => {
+  if (!background) loggerLoading.value = true
   try {
     const res = await cliJson(['-p', currentPortal.value, '-o', 'json', 'logger', 'get'])
+    // 世代已变化则丢弃过期响应
+    if (epoch !== loadEpoch) return
     if (!res.ok) {
-      notifyCliError(res.error)
+      if (!background) notifyCliError(res.error)
       return
     }
     if (res.data && typeof res.data === 'object') {
@@ -474,18 +519,25 @@ const loadLogger = async () => {
         res.data.level ?? res.data.file_level ?? res.data.logger_level ?? res.data.console_level
       const normalized = normalizeLoggerLevel(level)
       if (normalized) {
-        loggerLevel.value = normalized
+        if (!background) {
+          // 前台刷新总是覆盖下拉选择
+          loggerLevel.value = normalized
+        } else if (loggerLevel.value === loggerLastLoaded.value) {
+          // 后台刷新仅覆盖未被用户编辑过的选择，保留草稿
+          loggerLevel.value = normalized
+        }
+        loggerLastLoaded.value = normalized
         loggerRaw.value = ''
       } else {
-        // 无法识别的级别，清空下拉并展示原始输出，避免显示原始数字
-        loggerLevel.value = ''
+        // 无法识别的级别，前台清空下拉并展示原始输出，避免显示原始数字
+        if (!background) loggerLevel.value = ''
         loggerRaw.value = res.output
       }
     } else {
       loggerRaw.value = res.output
     }
   } finally {
-    loggerLoading.value = false
+    if (!background) loggerLoading.value = false
   }
 }
 
@@ -560,38 +612,62 @@ const runProxy = async () => {
 // ===== Tab 懒加载 =====
 const loadedTabs = ref<string[]>([])
 
+/** 当前 tab 的后台刷新函数映射：静默重新拉取（不弹错、不遮挡）；第二参数为发起时的世代 */
+const tabReloaders: Record<string, (background?: boolean, epoch?: number) => Promise<void>> = {
+  whitelist: loadWhitelist,
+  portForward: loadPortForward,
+  connector: loadConnectors,
+  credential: loadCredentials,
+  logger: loadLogger
+}
+
 const loadTabData = async (tab: string) => {
   if (!currentInstance.value || loadedTabs.value.includes(tab)) return
   loadedTabs.value.push(tab)
-  if (tab === 'whitelist') await loadWhitelist()
-  else if (tab === 'portForward') await loadPortForward()
-  else if (tab === 'connector') await loadConnectors()
-  else if (tab === 'credential') await loadCredentials()
-  else if (tab === 'logger') await loadLogger()
+  // 前台加载总是以最新世代发起
+  await tabReloaders[tab]?.()
 }
 
 watch(activeTab, (tab) => loadTabData(tab))
-watch(selectedConfigName, () => {
+watch([selectedConfigName, currentPortal, () => currentInstance.value?.pid], () => {
+  // 切换实例：世代递增使在途响应全部过期，清空已加载数据并前台重载当前 tab
+  loadEpoch++
   loadedTabs.value = []
   whitelistRaw.value = ''
+  whitelistTcpInput.value = ''
+  whitelistUdpInput.value = ''
+  whitelistLastLoaded.value = { tcp: '', udp: '' }
   portForwardRows.value = []
   portForwardRaw.value = ''
   connectorRows.value = []
   connectorRaw.value = ''
   credentialRaw.value = ''
   loggerRaw.value = ''
-  if (currentInstance.value) loadTabData(activeTab.value)
+  loggerLevel.value = ''
+  loggerLastLoaded.value = ''
+  stunRaw.value = statsRaw.value = proxyRaw.value = ''
+  if (pageActive && currentInstance.value) loadTabData(activeTab.value)
 })
 
-onMounted(async () => {
+let pageActive = false
+onActivated(() => {
+  pageActive = true
+})
+onDeactivated(() => {
+  pageActive = false
+})
+usePageRefresh(async () => {
+  const epoch = loadEpoch
+  const tab = activeTab.value
   await refreshInstances()
-  if (currentInstance.value) await loadTabData(activeTab.value)
+  // 实例或标签已切换时，由对应的 watch 加载；无需再启动一次查询。
+  if (!pageActive || !currentInstance.value || epoch !== loadEpoch || tab !== activeTab.value)
+    return
+  if (loadedTabs.value.includes(tab)) await tabReloaders[tab]?.(true)
+  else await loadTabData(tab)
 })
 
-onActivated(async () => {
-  await refreshInstances()
-})
-
+/** 手动刷新保留前台反馈。 */
 const refreshCurrentTab = async () => {
   loadedTabs.value = loadedTabs.value.filter((tab) => tab !== activeTab.value)
   await loadTabData(activeTab.value)

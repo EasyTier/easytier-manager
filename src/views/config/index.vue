@@ -42,8 +42,11 @@ import { attachConsole, info } from '@tauri-apps/plugin-log'
 import { ElMessageBox, ElNotification } from 'element-plus'
 import { cloneDeep } from 'lodash-es'
 import * as toml from 'smol-toml'
-import { onMounted, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
+import { usePageRefresh } from '@/hooks/web/usePageRefresh'
 import Form from './Form.vue'
+
+defineOptions({ name: 'UserConfig' })
 
 const { t } = useI18n()
 const easyTierStore = useEasyTierStore()
@@ -100,16 +103,21 @@ const checkServiceStatus = async () => {
 }
 const getConfigList = async () => {
   const fileList = await listTomlFiles()
+  // 以文件名索引旧列表，重建时保留已知的服务状态/安装方式，避免刷新瞬间状态闪空
+  const oldMap = new Map(easyTierStore.configList.map((item) => [item.fileName, item]))
   const tmpList: any = []
   for (const f of fileList) {
     const configName = f.replace('.toml', '')
+    const old = oldMap.get(f)
     tmpList.push({
       configFileName: configName,
-      fileName: f
+      fileName: f,
+      serviceStatus: old?.serviceStatus,
+      installMethod: old?.installMethod
     })
   }
   easyTierStore.setConfigList(tmpList)
-  checkServiceStatus()
+  await checkServiceStatus()
 }
 const serviceStatusDict = (status: string | boolean) => {
   if (!status) {
@@ -743,12 +751,14 @@ const createServerConfig = async () => {
 watch(configFileName, (value) => {
   formData.value.file_logger.file = value
 })
-onMounted(async () => {
-  // 启用 TargetKind::Webview 后，这个函数将把日志打印到浏览器控制台
-  attachConsole()
-  easyTierStore.setOs(await getOsType())
-  await getConfigList()
-  logsDir.value = await getLogsDir()
+usePageRefresh(async (first) => {
+  if (first) {
+    attachConsole()
+    easyTierStore.setOs(getOsType())
+  }
+  if (!dialogVisible.value) {
+    await Promise.all([getConfigList(), first && getLogsDir().then((dir) => (logsDir.value = dir))])
+  }
 })
 </script>
 

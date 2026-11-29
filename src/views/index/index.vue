@@ -40,6 +40,8 @@ import * as toml from 'smol-toml'
 import { computed, onActivated, onDeactivated, onMounted, reactive, ref, unref, watch } from 'vue'
 // 启用 TargetKind::Webview 后，这个函数将把日志打印到浏览器控制台
 attachConsole()
+// 与路由 KeepAlive 的 include 匹配，保证工作台页面被缓存
+defineOptions({ name: 'UserIndex' })
 const { t } = useI18n()
 const easyTierStore = useEasyTierStore()
 const trayStore = useTrayStore()
@@ -245,11 +247,16 @@ const getCurrentConfig = async () => {
   if (currentConfigCache.value) return currentConfigCache.value
   try {
     if (!currentNodeKey.value.fileName) return null
+    const fileNameAtRequest = currentNodeKey.value.fileName
     const dataConfig = (await readFileContent(
       `${CONFIG_PATH}/${currentNodeKey.value.fileName}`
     )) as string
     if (!dataConfig) return null
     const parsed = toml.parse(dataConfig) as unknown as EasyTierConfig
+    // 读取期间发生了配置切换，丢弃旧请求结果，避免错误配置文件被缓存
+    if (currentNodeKey.value.fileName !== fileNameAtRequest) {
+      return null
+    }
     currentConfigCache.value = parsed
     return parsed
   } catch (e) {
@@ -489,12 +496,15 @@ watch(
 const getConfigList = async () => {
   try {
     const fileList = await listTomlFiles()
-    const tmpList: any = []
-    for (const f of fileList) {
-      const configName = f.replace('.toml', '')
-      tmpList.push({ configFileName: configName, fileName: f })
-    }
-    easyTierStore.setConfigList(tmpList)
+    const current = easyTierStore.configList
+    if (current.length === fileList.length && fileList.every((f, i) => f === current[i].fileName))
+      return
+    const existing = new Map(current.map((item) => [item.fileName, item]))
+    easyTierStore.setConfigList(
+      fileList.map(
+        (f) => existing.get(f) ?? { configFileName: f.replace('.toml', ''), fileName: f }
+      )
+    )
   } catch (e) {
     error(`获取配置异常${e}`)
   }
@@ -558,9 +568,23 @@ const getNatType = (natType: any) => {
       return natType
   }
 }
+// 工作台轮询世代号：每次新的轮询请求或配置切换时递增，旧循环据此退出并丢弃在途结果
+let nodeInfoGeneration = 0
+let peerInfoGeneration = 0
+let workbenchActive = true
+/** 配置切换/跳转时递增全部轮询世代，使旧循环立即失效 */
+const bumpLoopsGeneration = () => {
+  nodeInfoGeneration++
+  peerInfoGeneration++
+  isNodeInfoLooping.value = false
+  isPeerInfoLooping.value = false
+}
+
 const getNodeInfo = async () => {
-  if (isNodeInfoLooping.value) return
+  const generation = nodeInfoGeneration
+  if (!workbenchActive || isNodeInfoLooping.value) return
   isNodeInfoLooping.value = true
+  const configAtStart = currentNodeKey.value.configFileName
   try {
     const maxRetry = 10
     let retryTime = 1
@@ -569,27 +593,38 @@ const getNodeInfo = async () => {
       if (retryTime >= maxRetry) {
         break
       }
+      if (generation !== nodeInfoGeneration) break
       if (!isFirstRun && !easyTierStore.stopLoop) {
         await sleep(10000)
       }
       if (easyTierStore.stopLoop && !isFirstRun) break
+      if (generation !== nodeInfoGeneration) break
       isFirstRun = false
 
       const config = await getCurrentConfig()
+      if (!config || generation !== nodeInfoGeneration) break
       const rpcPortal = normalizeRpcPortal(config?.rpc_portal)
       const cliArgs = ['-p', rpcPortal, '--output', 'json', 'node']
       const res = await runEasyTierCli(cliArgs)
-      if (res.code === 403) {
+      // CLI 在途期间发生配置切换/新轮询请求，丢弃旧结果避免覆盖新世代数据
+      if (generation !== nodeInfoGeneration) break
+      if (res?.code === 403) {
         easyTierStore.setStopLoop(true)
         break
       }
-      if (!res) {
+      const parsed = safeJsonParse(res, null)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         retryTime++
         continue
       }
-      nodeInfo.value = safeJsonParse(res)
+      nodeInfo.value = parsed
       // 同步到 store 缓存
       easyTierStore.cachedNodeInfo = nodeInfo.value
+      // 按配置名分桶写入多网络缓存，供切配置/运行总览恢复对应数据
+      easyTierStore.setNetworkStatusCache(configAtStart, {
+        nodeInfo: { ...nodeInfo.value },
+        updatedAt: Date.now()
+      })
       if (
         nodeInfo.value['ipv4_addr'] &&
         nodeInfo.value['stun_info'] &&
@@ -609,12 +644,14 @@ const getNodeInfo = async () => {
       if (easyTierStore.stopLoop) break
     }
   } finally {
-    isNodeInfoLooping.value = false
+    if (generation === nodeInfoGeneration) isNodeInfoLooping.value = false
   }
 }
 const getPeerInfo = async () => {
-  if (isPeerInfoLooping.value) return
+  const generation = peerInfoGeneration
+  if (!workbenchActive || isPeerInfoLooping.value) return
   isPeerInfoLooping.value = true
+  const configAtStart = currentNodeKey.value.configFileName
   try {
     let isFirstRun = true
     let retryTime = 1
@@ -622,6 +659,7 @@ const getPeerInfo = async () => {
       if (retryTime > 5) {
         break
       }
+      if (generation !== peerInfoGeneration) break
       // 如果不是第一次运行，则等待。第一次运行如果是启动后恢复状态，不需要等待太久
       if (!isFirstRun && !easyTierStore.stopLoop) {
         await sleep(easyTierStore.refreshInterval * 1000)
@@ -633,6 +671,7 @@ const getPeerInfo = async () => {
         await sleep(1000)
       }
       if (easyTierStore.stopLoop && !isFirstRun) break
+      if (generation !== peerInfoGeneration) break
       isFirstRun = false
 
       if (!currentNodeKey.value.configFileName) {
@@ -640,7 +679,7 @@ const getPeerInfo = async () => {
       }
 
       const data = await getCurrentConfig()
-      if (!data) {
+      if (!data || generation !== peerInfoGeneration) {
         break
       }
       const res = await runEasyTierCli([
@@ -650,19 +689,23 @@ const getPeerInfo = async () => {
         'json',
         'peer'
       ])
-      if (res.code === 403) {
+      // CLI 在途期间发生配置切换/新轮询请求，丢弃旧结果避免覆盖新世代数据
+      if (generation !== peerInfoGeneration) break
+      if (res?.code === 403) {
         easyTierStore.setStopLoop(true)
         easyTierStore.removeRunningList(currentNodeKey.value.configFileName)
         break
       }
-      if (!res) {
+      const rows = safeJsonParse(res, null)
+      if (!Array.isArray(rows)) {
         retryTime++
         continue
       } else {
         retryTime = 0
       }
       // peerInfo.value = parsePeerInfo(res)
-      peerInfo.value = safeJsonParse(res, [])
+      // 总览按原始 cost 统计直连数量，工作台只在展示副本上翻译字段。
+      peerInfo.value = rows.map((row) => ({ ...row }))
       const filter = peerInfo.value.filter((value) => value.ipv4 && value.cost !== 'Local')
       const filter1 = peerInfo.value.filter(
         (value) => value.ipv4 && value.cost !== 'Local' && value.cost === 'p2p'
@@ -681,6 +724,11 @@ const getPeerInfo = async () => {
       })
       // 同步到 store 缓存
       easyTierStore.cachedPeerInfo = [...peerInfo.value]
+      // 按配置名分桶写入多网络缓存，供切配置/运行总览恢复对应数据
+      easyTierStore.setNetworkStatusCache(configAtStart, {
+        peerInfo: rows,
+        updatedAt: Date.now()
+      })
       if (
         easyTierStore.p2pNotifySetting &&
         easyTierStore.p2pNotify &&
@@ -695,7 +743,7 @@ const getPeerInfo = async () => {
       if (easyTierStore.stopLoop) break
     }
   } finally {
-    isPeerInfoLooping.value = false
+    if (generation === peerInfoGeneration) isPeerInfoLooping.value = false
   }
 }
 /**
@@ -754,6 +802,8 @@ const updateRunningList = async (res?: any) => {
 const applyPendingWorkbenchConfig = () => {
   const pending = easyTierStore.consumePendingWorkbenchConfig()
   if (!pending?.configFileName) return false
+  // 跳转切换配置：递增轮询世代，旧循环与在途 CLI 结果立即失效
+  bumpLoopsGeneration()
   currentNodeKey.value = {
     configFileName: pending.configFileName,
     fileName: pending.fileName || `${pending.configFileName}.toml`,
@@ -806,6 +856,8 @@ const startAction = async () => {
       }
       // info(`运行配置结果:${JSON.stringify(res)}`)
       easyTierStore.stopSetRoute = false
+      // 启动成功：递增轮询世代，使旧循环失效后由新数据周期接管
+      bumpLoopsGeneration()
       await updateRunningList()
       easyTierStore.setStopLoop(false)
       easyTierStore.setP2pNotify(true)
@@ -840,6 +892,8 @@ const startAction = async () => {
 }
 const stopAction = async () => {
   info(`停止运行配置:${currentNodeKey.value.configFileName}`)
+  // 停止：递增轮询世代，旧循环与在途 CLI 结果立即失效
+  bumpLoopsGeneration()
   const item = easyTierStore.getRunningItem(currentNodeKey.value.configFileName)
   if (item && item.pid) {
     const res = await killProcess(item.pid)
@@ -883,6 +937,8 @@ const reset = async () => {
   // 清除 store 缓存
   easyTierStore.cachedNodeInfo = {}
   easyTierStore.cachedPeerInfo = []
+  // 已停止的配置不再有效，同步移除其多网络缓存，避免后续恢复到过期状态
+  easyTierStore.removeNetworkStatusCache(currentNodeKey.value.configFileName)
   easyTierStore.removeRunningList(currentNodeKey.value.configFileName)
   await updateRunningList()
 }
@@ -904,19 +960,18 @@ const clearLog = async () => {
 }
 const currentNodeKeyChange = async () => {
   try {
+    // 配置切换：递增轮询世代，旧循环与在途 CLI 结果立即失效
+    bumpLoopsGeneration()
     currentConfigCache.value = null
     easyTierStore.setErrRunNotify(true)
     easyTierStore.setLastSelectedConfig(currentNodeKey.value)
+    const configKey = currentNodeKey.value.configFileName
+    restoreWorkbenchSnapshot()
+    const generation = nodeInfoGeneration
     const res = await updateRunningList()
-    if (res.length > 0) {
+    if (!workbenchActive || generation !== nodeInfoGeneration) return
+    if (res.some((item: RunningItem) => item.configFileName === configKey)) {
       easyTierStore.setStopLoop(false)
-      // 切换配置时，如果 store 中有该配置的缓存数据，先恢复显示
-      if (easyTierStore.cachedNodeInfo && Object.keys(easyTierStore.cachedNodeInfo).length > 0) {
-        nodeInfo.value = { ...easyTierStore.cachedNodeInfo }
-      }
-      if (easyTierStore.cachedPeerInfo && easyTierStore.cachedPeerInfo.length > 0) {
-        peerInfo.value = [...easyTierStore.cachedPeerInfo]
-      }
       getNodeInfo()
       getPeerInfo()
       return
@@ -924,8 +979,6 @@ const currentNodeKeyChange = async () => {
     nodeInfo.value = {}
     peerInfo.value.length = 0
     descriptionCollapse.value = false
-    easyTierStore.cachedNodeInfo = {}
-    easyTierStore.cachedPeerInfo = []
     easyTierStore.setStopLoop(true)
     // 即使未运行，也尝试查询一次
     getNodeInfo()
@@ -994,6 +1047,18 @@ const clearAllColumns = () => {
 const selectedColumnsChange = (val) => {
   easyTierStore.setSelectedColumns(val)
 }
+
+/** 切换配置时只显示对应实例的快照，不复用其他实例的表格行。 */
+const restoreWorkbenchSnapshot = () => {
+  const cached = easyTierStore.multiNetworkCache[currentNodeKey.value.configFileName]
+  nodeInfo.value = cached?.nodeInfo ?? {}
+  peerInfo.value = (cached?.peerInfo ?? []).map((row) => ({
+    ...row,
+    cost: routeCost(row.cost),
+    nat_type: getNatType(row.nat_type),
+    delayColor: getDelayColor(row.lat_ms)
+  }))
+}
 onMounted(async () => {
   try {
     // 1. 先检查是否为冷启动
@@ -1035,23 +1100,7 @@ onMounted(async () => {
 
     if (isRunning) {
       easyTierStore.setStopLoop(false)
-      // 优先使用多网络缓存中对应配置的数据
-      const multi = easyTierStore.multiNetworkCache[currentNodeKey.value.configFileName]
-      if (multi?.nodeInfo && Object.keys(multi.nodeInfo).length > 0) {
-        nodeInfo.value = { ...multi.nodeInfo }
-        easyTierStore.cachedNodeInfo = { ...multi.nodeInfo }
-      } else if (
-        easyTierStore.cachedNodeInfo &&
-        Object.keys(easyTierStore.cachedNodeInfo).length > 0
-      ) {
-        nodeInfo.value = { ...easyTierStore.cachedNodeInfo }
-      }
-      if (multi?.peerInfo && multi.peerInfo.length > 0) {
-        peerInfo.value = [...multi.peerInfo]
-        easyTierStore.cachedPeerInfo = [...multi.peerInfo]
-      } else if (easyTierStore.cachedPeerInfo && easyTierStore.cachedPeerInfo.length > 0) {
-        peerInfo.value = [...easyTierStore.cachedPeerInfo]
-      }
+      restoreWorkbenchSnapshot()
       getNodeInfo()
       getPeerInfo()
     } else if (isColdStart && easyTierStore.autoRunNetworkSetting) {
@@ -1067,44 +1116,45 @@ onMounted(async () => {
   }
 })
 
+// 首次激活与 onMounted 同一时刻触发，初始化已在 onMounted 完成，避免重复执行
+let isFirstActivation = true
+
 // 页面被 keep-alive 激活时，恢复缓存数据并静默刷新
 onActivated(async () => {
-  // 处理从运行总览跳转选中
-  const hasPending = applyPendingWorkbenchConfig()
-  if (hasPending) {
-    currentConfigCache.value = null
-    await updateRunningList()
-    nodeInfo.value = {}
-    peerInfo.value = []
-    // 尝试恢复该配置的多网络缓存
-    const multi = easyTierStore.multiNetworkCache[currentNodeKey.value.configFileName]
-    if (multi?.nodeInfo) nodeInfo.value = { ...multi.nodeInfo }
-    if (multi?.peerInfo) peerInfo.value = [...multi.peerInfo]
+  workbenchActive = true
+  // 首次激活跳过，交给 onMounted 初始化
+  if (isFirstActivation) {
+    isFirstActivation = false
+    return
   }
+  // 处理从运行总览跳转选中（内部会递增轮询世代使旧轮询失效）
+  const hasPending = applyPendingWorkbenchConfig()
+  if (hasPending) restoreWorkbenchSnapshot()
+  currentConfigCache.value = null
+  const generation = nodeInfoGeneration
+  await Promise.all([updateRunningList(), getConfigList()])
+  if (!workbenchActive || generation !== nodeInfoGeneration) return
 
   // 如果正在运行，先恢复缓存数据让用户立刻看到内容，再静默刷新
   const isRunning = easyTierStore.runningList.some(
     (i) => i.configFileName === currentNodeKey.value.configFileName
   )
   if (isRunning) {
-    // 先恢复缓存数据
-    if (!hasPending) {
-      if (easyTierStore.cachedNodeInfo && Object.keys(easyTierStore.cachedNodeInfo).length > 0) {
-        nodeInfo.value = { ...easyTierStore.cachedNodeInfo }
-      }
-      if (easyTierStore.cachedPeerInfo && easyTierStore.cachedPeerInfo.length > 0) {
-        peerInfo.value = [...easyTierStore.cachedPeerInfo]
-      }
-    }
     // 静默刷新最新数据
     easyTierStore.setStopLoop(false)
     getNodeInfo()
     getPeerInfo()
+  } else {
+    nodeInfo.value = {}
+    peerInfo.value = []
+    easyTierStore.setStopLoop(true)
   }
 })
 
 // 页面被 keep-alive 停用时，停止轮询（保持缓存数据）
 onDeactivated(() => {
+  workbenchActive = false
+  bumpLoopsGeneration()
   easyTierStore.setStopLoop(true)
 })
 </script>
