@@ -1017,6 +1017,7 @@ name = "easytier-manager-pro"
 version = "3.8.0"
 dependencies = [
  "chrono",
+ "libc",
  "log",
  "serde",
  "serde_json",

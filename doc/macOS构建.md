@@ -89,3 +89,13 @@ hdiutil detach /tmp/etm
 macOS 的进程命令行可能包含带空格的 `Application Support` 路径。工作台会从结构化进程字段和完整命令行中识别配置文件，避免把路径截断为 `Application.toml`。
 
 macOS 工作台操作列支持 Ping、端口检测和 SSH；Windows 额外支持 RDP 和 Xshell。macOS 端口检测通过 Terminal 执行 `nc`，需要允许应用控制 Terminal。
+
+## 运行时授权：一次性 root helper
+
+EasyTier 内核在 macOS 上需要 root 才能创建 TUN 虚拟网卡，因此启动/停止内核必须提权。AppleScript 的 `with administrator privileges` 每次调用都会弹授权框且无法缓存凭据，所以改为如下机制：
+
+1. 首次启动（或停止）内核时，应用通过系统授权框拉起一个常驻的 root helper 进程（**只弹这一次**）。
+2. helper 在 `/private/var/run/easytier-manager-pro-<uid>.sock` 监听，socket 归属当前用户且权限为 `0600`。
+3. 之后所有的内核启动/停止请求都通过该本地 socket 完成，不再弹窗。helper 会校验内核路径与受管目录一致，并只接受终止受管内核的请求。
+
+helper 进程不随 App 退出而结束，但重启系统后 socket 会被清理，下一次启动会再弹一次授权。整个过程不修改 `/Library` 或 `/etc/sudoers`。
