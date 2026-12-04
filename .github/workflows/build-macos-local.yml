@@ -19,7 +19,9 @@ env:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # macos-latest 现指向 macOS 26 arm64（M1 / 3 核 7GB）池，容量紧张时 job 会拿不到 runner。
+    # 两个目标统一在 Intel runner 上交叉编译，避免依赖 arm64 runner 池。
+    runs-on: macos-15-intel
     timeout-minutes: 90
     strategy:
       fail-fast: false
