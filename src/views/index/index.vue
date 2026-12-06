@@ -850,7 +850,8 @@ const applyPendingWorkbenchConfig = () => {
   return true
 }
 const startAction = async (automatic: boolean | MouseEvent = false) => {
-  if (isWindows && isStarting.value) return
+  // macOS 下同样需要防重入：并发启动会重复触发 root helper 授权框
+  if (isStarting.value) return
   if (isWindows) isStarting.value = true
   const auto = automatic === true
   if (isWindows) {

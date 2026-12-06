@@ -92,10 +92,11 @@ macOS 工作台操作列支持 Ping、端口检测和 SSH；Windows 额外支持
 
 ## 运行时授权：一次性 root helper
 
-EasyTier 内核在 macOS 上需要 root 才能创建 TUN 虚拟网卡，因此启动/停止内核必须提权。AppleScript 的 `with administrator privileges` 每次调用都会弹授权框且无法缓存凭据，所以改为如下机制：
+EasyTier 内核在 macOS 上需要 root 才能创建 TUN 虚拟网卡，因此启动/停止内核必须提权。AppleScript 的 `with administrator privileges` 没有可长期复用的凭据缓存，所以改为如下机制：
 
-1. 首次启动（或停止）内核时，应用通过系统授权框拉起一个常驻的 root helper 进程（**只弹这一次**）。
-2. helper 在 `/private/var/run/easytier-manager-pro-<uid>.sock` 监听，socket 归属当前用户且权限为 `0600`。
-3. 之后所有的内核启动/停止请求都通过该本地 socket 完成，不再弹窗。helper 会校验内核路径与受管目录一致，并只接受终止受管内核的请求。
+1. 首次启动（或停止）内核时，应用通过系统授权框拉起一个常驻的 root helper 进程（**只弹这一次**）。授权脚本同步调用主程序的 `--macos-helper-spawn` 模式：进程 `fork` 后子进程 `setsid` 创建新 session 再 `exec` 为 helper，父进程立即退出。**不能改用 `nohup ... &`**——macOS 在 Authorization Services 上下文退出时会回收同一 session 的后台进程，helper 会立刻死掉，导致每次启动都重新弹密码框。
+2. helper 在 `/private/var/run/easytier-manager-pro-v2-<uid>.sock` 监听（路径带协议版本，避免复用旧版残留 helper），socket 归属当前用户且权限为 `0600`。
+3. 之后所有的内核启动/停止请求都通过该本地 socket 完成，不再弹窗。helper 每次按数据目录实时解析受管内核路径（兼容内核升级），只接受启动受管内核、终止受管内核的请求。
+4. `ensure_helper` 全程加锁，一批并发的启动/停止请求最多弹一次授权框；helper 日志写入 `<数据目录>/logs/macos-helper.log`。
 
-helper 进程不随 App 退出而结束，但重启系统后 socket 会被清理，下一次启动会再弹一次授权。整个过程不修改 `/Library` 或 `/etc/sudoers`。
+helper 进程不随 App 退出而结束，但重启系统后 socket 会被清理，下一次启动会再弹一次授权。整个过程不修改 `/Library` 或 `/etc/sudoers`。若需要「跨重启也只授权一次」，可进一步改为 launchd LaunchDaemon 方案。

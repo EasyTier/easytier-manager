@@ -605,10 +605,17 @@ fn show_window(app: &AppHandle) {
         .expect("Can't Bring Window to Focus");
 }
 
+/// main 在系统授权上下文中收到 `--macos-helper-spawn` 时调用：
+/// fork + setsid 出独立 session 的 helper，父进程立即返回。
+#[cfg(target_os = "macos")]
+pub fn spawn_macos_helper(socket: &str, uid: u32, data_dir: &str) {
+    macos_helper::spawn_macos_helper(socket, uid, data_dir);
+}
+
 /// main 在收到 `--macos-helper` 时进入常驻 root 服务模式，不启动 Tauri GUI。
 #[cfg(target_os = "macos")]
-pub fn run_macos_helper(socket: &str, uid: u32, expected_core: &str) {
-    macos_helper::run_macos_helper(socket, uid, expected_core);
+pub fn run_macos_helper(socket: &str, uid: u32, data_dir: &str) {
+    macos_helper::run_macos_helper(socket, uid, data_dir);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
