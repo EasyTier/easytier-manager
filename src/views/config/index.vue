@@ -263,13 +263,10 @@ const addConfigAction = async () => {
         ? formData.value.file_logger.dir
         : logsDir.value
       formData.value.file_logger.file = configFileName.value
-      if (
-        formData.value.proxy_network?.length === 0 ||
-        formData.value.proxy_network![0].cidr === undefined
-      ) {
+      if (formData.value.proxy_network?.[0]?.cidr === undefined) {
         formData.value.proxy_network = undefined
       }
-      if (formData.value.peer?.length === 0 || formData.value.peer![0].uri === undefined) {
+      if (formData.value.peer?.[0]?.uri === undefined) {
         formData.value.peer = undefined
       }
       if (formData.value.console_logger?.level === undefined) {
@@ -380,18 +377,10 @@ const saveConfigAction = async () => {
         //   : logsDir.value
         formData.value.file_logger.dir = logsDirPath
         formData.value.file_logger.file = configFileName.value
-        if (
-          !formData.value.proxy_network ||
-          formData.value.proxy_network?.length === 0 ||
-          formData.value.proxy_network![0].cidr === undefined
-        ) {
+        if (formData.value.proxy_network?.[0]?.cidr === undefined) {
           formData.value.proxy_network = undefined
         }
-        if (
-          !formData.value.peer ||
-          formData.value.peer?.length === 0 ||
-          formData.value.peer![0].uri === undefined
-        ) {
+        if (formData.value.peer?.[0]?.uri === undefined) {
           formData.value.peer = undefined
         }
         if (!formData.value.console_logger || formData.value.console_logger?.level === undefined) {
