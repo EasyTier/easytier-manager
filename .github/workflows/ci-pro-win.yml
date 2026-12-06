@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - feat/macos-11-compat
+      - feat/macos-helper-one-time-auth
 
 permissions: write-all
 env:
