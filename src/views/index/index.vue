@@ -902,12 +902,16 @@ const startAction = async (automatic: boolean | MouseEvent = false) => {
   await runEasyTierCore(currentNodeKey.value.fileName!, auto)
     .then(async (res) => {
       if (res === 403 || res?.code === 403) {
+        const detail = typeof res === 'object' && res ? res.msg : undefined
+        const isRuntime = typeof res === 'object' && res && res.source === 'runtime'
         throw new Error(
-          isWindows && res?.msg?.startsWith('runtime.')
-            ? t(res.msg)
-            : res?.msg
-              ? `配置校验失败：${res.msg}`
-              : '内核启动失败'
+          isWindows && detail?.startsWith('runtime.')
+            ? t(detail)
+            : isRuntime
+              ? detail || '内核启动失败'
+              : detail
+                ? `配置校验失败：${detail}`
+                : '内核启动失败'
         )
       }
       // info(`运行配置结果:${JSON.stringify(res)}`)
