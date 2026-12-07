@@ -6,6 +6,7 @@ on:
     branches:
       - codex/macos-local-build
       - feat/macos-11-compat
+      - feat/macos-helper-one-time-auth
 
 permissions:
   contents: read

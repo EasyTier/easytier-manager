@@ -1201,7 +1201,11 @@
           </el-form-item>
         </el-col>
         <el-col :span="12">
-          <el-form-item prop="flags.relay_all_peer_rpc">
+          <el-form-item
+            prop="flags.relay_all_peer_rpc"
+            label-width="auto"
+            class="relay-all-peer-rpc-item"
+          >
             <template #label>
               {{ t('easytier.relay_all_peer_rpc') }}
               <el-tooltip
@@ -2998,5 +3002,10 @@ defineExpose({
 
 .label-info-icon:hover {
   color: var(--el-color-primary);
+}
+
+/* 带 tooltip 的长 label 按内容宽度显示，避免被全局 label-width 挤断行 */
+.relay-all-peer-rpc-item :deep(.el-form-item__label) {
+  white-space: nowrap;
 }
 </style>
