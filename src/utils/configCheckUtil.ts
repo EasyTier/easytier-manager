@@ -65,7 +65,9 @@ export async function saveCompatibleConfig(fileName: string, content: string): P
     JSON.stringify(parsed) === JSON.stringify(adapted) ? content : toml.stringify(adapted)
   const directory = await getConfigDir()
   const path = await join(directory, fileName)
-  const temporaryName = `.${fileName}.${crypto.randomUUID()}.tmp`
+  // 不能以 "." 开头：tauri-plugin-fs 在 Unix 上默认 require_literal_leading_dot=true，
+  // 权限范围里的 "**" 不匹配隐藏文件，写这类文件会报 forbidden path。
+  const temporaryName = `easytier-config-${fileName}.${crypto.randomUUID()}.tmp`
   const temporary = await join(directory, temporaryName)
   try {
     await writeTextFile(temporary, output)

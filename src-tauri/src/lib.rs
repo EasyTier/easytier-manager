@@ -12,6 +12,8 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_log::{Target, TargetKind};
 use tauri_plugin_store::StoreExt;
 mod egress_ip;
+#[cfg(target_os = "macos")]
+mod macos_helper;
 mod ssh_clients;
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -376,7 +378,7 @@ fn install_core_archive(
 }
 
 #[cfg(target_os = "macos")]
-fn run_osascript(lines: &[&str], args: &[String]) -> Result<String, String> {
+pub(crate) fn run_osascript(lines: &[&str], args: &[String]) -> Result<String, String> {
     let mut command = Command::new("/usr/bin/osascript");
     for line in lines {
         command.arg("-e").arg(line);
@@ -437,41 +439,17 @@ fn start_core_macos(
             log_count.map(|v| v.to_string()).unwrap_or_default(),
         ];
         args.extend(process_args.unwrap_or_default());
-        let output = run_osascript(
-            &[
-                "on run argv",
-                "set corePath to quoted form of item 1 of argv",
-                "set logPath to quoted form of item 2 of argv",
-                "set logLevel to quoted form of item 3 of argv",
-                "set configPath to quoted form of item 4 of argv",
-                "set rpcPortal to item 5 of argv",
-                "set logSize to item 6 of argv",
-                "set logCount to item 7 of argv",
-                "set commandLine to corePath & \" --file-log-dir \" & logPath & \" --file-log-level \" & logLevel & \" --config-file \" & configPath",
-                // 仅在用户配置了日志滚动限制时追加，未配置交给内核默认值
-                "if logSize is not \"\" then set commandLine to commandLine & \" --file-log-size \" & logSize",
-                "if logCount is not \"\" then set commandLine to commandLine & \" --file-log-count \" & logCount",
-                "if rpcPortal is not \"\" then set commandLine to commandLine & \" --rpc-portal \" & quoted form of rpcPortal",
-                "repeat with i from 8 to count of argv",
-                "set commandLine to commandLine & \" \" & quoted form of item i of argv",
-                "end repeat",
-                "return do shell script commandLine & \" >/dev/null 2>&1 & echo $!\" with administrator privileges",
-                "end run",
-            ],
-            &args,
-        )?;
-        output
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| format!("macOS did not return a valid core PID: {output}"))
+        // 首次调用会通过系统授权拉起常驻 root helper，之后复用该授权，
+        // 不再每次启动内核都弹密码框。
+        macos_helper::start_core(&args, &data_dir)
     }
 }
 
 #[tauri::command]
-fn stop_core_macos(pid: u32, force: bool) -> Result<(), String> {
+fn stop_core_macos(app: AppHandle, pid: u32, force: bool) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pid, force);
+        let _ = (app, pid, force);
         return Err("macOS elevated stop is unavailable on this platform".to_string());
     }
     #[cfg(target_os = "macos")]
@@ -479,18 +457,11 @@ fn stop_core_macos(pid: u32, force: bool) -> Result<(), String> {
         if pid <= 1 {
             return Err("invalid process id".to_string());
         }
-        let signal = if force { "-KILL" } else { "-TERM" };
-        run_osascript(
-            &[
-                "on run argv",
-                "set signalName to item 1 of argv",
-                "set processId to item 2 of argv",
-                "return do shell script \"/bin/kill \" & signalName & \" \" & processId with administrator privileges",
-                "end run",
-            ],
-            &[signal.to_string(), pid.to_string()],
-        )?;
-        Ok(())
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| format!("failed to locate application data directory: {error}"))?;
+        macos_helper::stop_core(pid, force, &data_dir)
     }
 }
 
@@ -632,6 +603,19 @@ fn show_window(app: &AppHandle) {
         .expect("Sorry, no window found")
         .set_focus()
         .expect("Can't Bring Window to Focus");
+}
+
+/// main 在系统授权上下文中收到 `--macos-helper-spawn` 时调用：
+/// fork + setsid 出独立 session 的 helper，父进程立即返回。
+#[cfg(target_os = "macos")]
+pub fn spawn_macos_helper(socket: &str, uid: u32, data_dir: &str) {
+    macos_helper::spawn_macos_helper(socket, uid, data_dir);
+}
+
+/// main 在收到 `--macos-helper` 时进入常驻 root 服务模式，不启动 Tauri GUI。
+#[cfg(target_os = "macos")]
+pub fn run_macos_helper(socket: &str, uid: u32, data_dir: &str) {
+    macos_helper::run_macos_helper(socket, uid, data_dir);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

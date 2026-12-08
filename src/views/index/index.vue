@@ -905,6 +905,9 @@ const applyPendingWorkbenchConfig = () => {
 }
 /** 启动当前选中的配置，并在手动触发时立即给出初始进度通知。 */
 const startAction = async (automatic: boolean | MouseEvent = false) => {
+  // macOS 下同样需要防重入：并发启动会重复触发 root helper 授权框
+  // if (isStarting.value) return
+  // if (isWindows) isStarting.value = true
   if (isStarting.value || isStopping.value) return
   const auto = automatic === true
   isStarting.value = true
@@ -989,12 +992,16 @@ const startAction = async (automatic: boolean | MouseEvent = false) => {
   })
     .then(async (res) => {
       if (res === 403 || res?.code === 403) {
+        const detail = typeof res === 'object' && res ? res.msg : undefined
+        const isRuntime = typeof res === 'object' && res && res.source === 'runtime'
         throw new Error(
-          isWindows && res?.msg?.startsWith('runtime.')
-            ? t(res.msg)
-            : res?.msg
-              ? `配置校验失败：${res.msg}`
-              : '内核启动失败'
+          isWindows && detail?.startsWith('runtime.')
+            ? t(detail)
+            : isRuntime
+              ? detail || '内核启动失败'
+              : detail
+                ? `配置校验失败：${detail}`
+                : '内核启动失败'
         )
       }
       // info(`运行配置结果:${JSON.stringify(res)}`)

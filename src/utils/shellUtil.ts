@@ -277,7 +277,7 @@ export async function runEasyTierCore(
     const checkResult = await prepareConfigForRun(configFileName)
     if (!checkResult.valid) {
       error('配置校验失败，取消启动；详细原因已返回界面')
-      return { code: 403, msg: checkResult.message }
+      return { code: 403, source: 'validation', msg: checkResult.message }
     }
     // 读取配置文件获取日志配置和 rpc_portal
     // v2.5.0 起 rpc_portal 不再从配置文件读取，需通过 --rpc-portal 命令行参数传递
@@ -320,9 +320,11 @@ export async function runEasyTierCore(
     info(`运行结果：${res}`)
     return res
   } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e)
     error(`运行 easytier-core失败:${JSON.stringify(e)}`)
-    if ((await getPlatform()) !== 'windows') return 403
-    return { code: 403, msg: e instanceof Error ? e.message : String(e) }
+    // 不要把真实错误吞成裸 403，否则界面只能显示「内核启动失败」，
+    // 无法区分授权失败、helper 未就绪等具体情况。
+    return { code: 403, source: 'runtime', msg: detail }
   }
 }
 
