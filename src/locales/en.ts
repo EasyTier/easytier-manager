@@ -6,11 +6,21 @@ export default {
     stopped: 'Not running',
     unknown: 'Unknown',
     help: 'About run modes',
+    helpTitle: 'About Run Modes',
+    currentMode: 'Current',
     directHelp:
       'Direct run starts the EasyTier core with the current configuration file. The core can continue running after the manager exits.',
     serviceHelp:
       'Windows manages starting and stopping Windows services. Services can start at boot and continue running after the manager exits.',
+    directSummary:
+      'Started directly from the workbench. Start or stop it in the workbench; it stays running after the manager exits.',
+    serviceSummary:
+      'Managed by Windows Service Control Manager. Manage it in Configuration → Windows service operations.',
+    stoppedSummary:
+      'Not running. Start it directly in the workbench or via Windows service operations.',
+    unknownSummary: 'Unable to confirm process source or service status. Refresh and try again.',
     manageService: 'Manage service instances in Configuration → Windows service operations.',
+    goConfigManage: 'Manage on Configuration page',
     unknownBlocked:
       'The process source or service status could not be confirmed. Operation blocked; refresh and try again.',
     alreadyRunning: 'This configuration is already running. Stop the existing instance first.',
@@ -22,13 +32,33 @@ export default {
     serviceActionFailed: 'Service operation failed. Check permissions and refresh the status.',
     serviceActionSent:
       'Service operation submitted. The state may take a few seconds to change; refresh shortly.',
+    startingTitle: 'Starting',
+    startingMessage: 'Please wait, starting configuration...',
+    startingWithRouteMessage: 'Please wait, starting and configuring network parameters...',
+    stoppingTitle: 'Stopping',
+    stoppingMessage: 'Please wait, stopping the current configuration...',
+    serviceStartingTitle: 'Starting service',
+    serviceStartingMessage: 'Please wait, submitting service start request...',
+    serviceStoppingTitle: 'Stopping service',
+    serviceStoppingMessage:
+      'Please wait, submitting service stop request. Status updates may take a few seconds...',
+    startServiceDisabledTip:
+      'This configuration is running as a Windows service. Manage it on the Configuration page.',
+    stopServiceDisabledTip: 'Running as a Windows service. Stop it on the Configuration page.',
     goConfig: 'Go to configuration',
     startService: 'Start service',
     stopService: 'Stop service',
     serviceStatus: 'Service status',
     serviceOperations: 'Windows service operations',
+    pathTitle: 'Installation path',
     pathHint:
       'Before installing a service, avoid placing the application in a path containing spaces or Chinese characters where possible. Service instances must use Start service and Stop service, rather than the workbench controls.',
+    configNoticeBrief:
+      'Windows tip: Avoid spaces or non-ASCII paths for services; direct run and Windows services are managed separately.',
+    viewDetails: 'Details',
+    usageGuide: 'Usage guide',
+    hideNotice: 'Hide banner',
+    showNotice: 'Show top tip banner',
     workbenchHint:
       'Run in the workbench starts the core directly with the current configuration. The core can continue running after the manager exits.',
     serviceHint:

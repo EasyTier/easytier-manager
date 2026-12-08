@@ -1,7 +1,8 @@
 <script setup lang="tsx">
-import RunModeBadge from '@/components/RunModeBadge.vue'
+import RunModeHelpPopover from '@/components/RunModeHelpPopover.vue'
 import {
   getWindowsConfigRuntime,
+  queryWindowsSnapshot,
   requireDirectStart,
   requireDirectStop
 } from '@/utils/windowsRuntime'
@@ -29,7 +30,15 @@ import {
   safeJsonParse
 } from '@/utils/shellUtil'
 import { getOsType, notify, sleep } from '@/utils/sysUtil'
-import { ArrowDown, CopyDocument, Link, Monitor, Platform, Setting } from '@element-plus/icons-vue'
+import {
+  ArrowDown,
+  CopyDocument,
+  Link,
+  Monitor,
+  Platform,
+  QuestionFilled,
+  Setting
+} from '@element-plus/icons-vue'
 import { invoke } from '@tauri-apps/api/core'
 import { attachConsole, error, info } from '@tauri-apps/plugin-log'
 import { Command } from '@tauri-apps/plugin-shell'
@@ -41,7 +50,8 @@ import {
   ElNotification,
   ElOption,
   ElSelect,
-  ElTree
+  ElTree,
+  type NotificationHandle
 } from 'element-plus'
 import * as toml from 'smol-toml'
 import { computed, onActivated, onDeactivated, onMounted, reactive, ref, unref, watch } from 'vue'
@@ -55,6 +65,7 @@ const trayStore = useTrayStore()
 const logDialogVisible = ref(false)
 const descriptionCollapse = ref(false)
 const isStarting = ref(false)
+const isStopping = ref(false)
 const isInitializing = ref(false)
 const logData = ref('')
 const disabledAutoMetricAdapter = ref<string | null>(null)
@@ -409,8 +420,51 @@ const runningTag = computed(() => {
     (i) => i.configFileName === currentNodeKey.value.configFileName
   )
 })
-// 综合状态：loading = 正在启动或正在初始化
-const isLoading = computed(() => isStarting.value || isInitializing.value)
+// 综合状态：loading = 正在启动、正在停止或正在初始化
+const isLoading = computed(() => isStarting.value || isStopping.value || isInitializing.value)
+
+/** 融合式状态胶囊的语义风格（区分加载/未知/直接运行/Windows 服务/未运行） */
+const statusPillTheme = computed(() => {
+  if (isLoading.value) return 'warning'
+  if (isWindows && runMode.value === 'unknown') return 'warning'
+  if (isWindows && runMode.value === 'service') return 'service'
+  if (runningTag.value) return 'success'
+  return 'idle'
+})
+
+/** 融合式状态胶囊的主状态文案 */
+const statusMainText = computed(() => {
+  if (isStarting.value) return t('runtime.startingTitle') + '...'
+  if (isStopping.value) return t('runtime.stoppingTitle') + '...'
+  if (isInitializing.value) return t('common.loading')
+  if (isWindows && runMode.value === 'unknown') return t('runtime.unknown')
+  return runningTag.value ? t('easytier.running') : t('easytier.stopping')
+})
+
+/** 仅在 Windows 且处于运行态时展示运行方式后缀，避免“未运行 · 未运行”重复 */
+const statusModeSuffix = computed(() => {
+  if (!isWindows || isLoading.value) return ''
+  if (runMode.value === 'direct' || runMode.value === 'service') {
+    return t('runtime.' + runMode.value)
+  }
+  return ''
+})
+
+/** 运行按钮因服务模式或状态未知被禁用时的提示文案 */
+const startDisabledTip = computed(() => {
+  if (!isWindows || isLoading.value) return ''
+  if (runMode.value === 'service') return t('runtime.startServiceDisabledTip')
+  if (runMode.value === 'unknown') return t('runtime.unknownBlocked')
+  return ''
+})
+
+/** 停止按钮因服务模式或状态未知被禁用时的提示文案 */
+const stopDisabledTip = computed(() => {
+  if (!isWindows || isLoading.value) return ''
+  if (runMode.value === 'service') return t('runtime.stopServiceDisabledTip')
+  if (runMode.value === 'unknown') return t('runtime.unknownBlocked')
+  return ''
+})
 const openMacTerminal = async (action: 'ping' | 'telnet' | 'ssh', host: string, port?: number) => {
   try {
     await invoke('open_terminal_macos', { action, host, port })
@@ -849,14 +903,32 @@ const applyPendingWorkbenchConfig = () => {
   currentConfigCache.value = null
   return true
 }
+/** 启动当前选中的配置，并在手动触发时立即给出初始进度通知。 */
 const startAction = async (automatic: boolean | MouseEvent = false) => {
-  if (isWindows && isStarting.value) return
-  if (isWindows) isStarting.value = true
+  if (isStarting.value || isStopping.value) return
   const auto = automatic === true
+  isStarting.value = true
+  let startNotice: NotificationHandle | null = null
+  let notifiedExitRoute = false
+
+  // 手动点击时立即弹出初始通知，避免在 Windows 状态扫描或读配置期间出现无反馈空白
+  if (!auto) {
+    notifiedExitRoute = Boolean(isWindows && currentConfigCache.value?.config_exit_nodes_route)
+    startNotice = ElNotification({
+      title: t('runtime.startingTitle'),
+      message: notifiedExitRoute
+        ? t('runtime.startingWithRouteMessage')
+        : t('runtime.startingMessage'),
+      type: 'info',
+      duration: notifiedExitRoute ? 10000 : 6000
+    })
+  }
+
   if (isWindows) {
     try {
       await requireDirectStart(currentNodeKey.value.fileName!, auto)
     } catch (e) {
+      startNotice?.close()
       ElMessage.warning(t((e as Error).message))
       isStarting.value = false
       await refreshRunMode()
@@ -864,21 +936,42 @@ const startAction = async (automatic: boolean | MouseEvent = false) => {
     }
   }
   info(`开始运行配置:${currentNodeKey.value.fileName!}`)
-  isStarting.value = true
-  try {
-    const currentConfig = await getCurrentConfig()
-    // 如果配置了运行前清空日志，则清空当前配置的日志文件
-    if (currentConfig?.clear_log_on_run) {
+
+  const currentConfig = await getCurrentConfig()
+  const needsExitRoute = Boolean(isWindows && currentConfig?.config_exit_nodes_route)
+
+  // 自动启动校验通过后再弹提示，或当未命中缓存但配置开启出口路由时升级为 10 秒提示
+  if (!startNotice) {
+    startNotice = ElNotification({
+      title: t('runtime.startingTitle'),
+      message: needsExitRoute
+        ? t('runtime.startingWithRouteMessage')
+        : t('runtime.startingMessage'),
+      type: 'info',
+      duration: needsExitRoute ? 10000 : 6000
+    })
+  } else if (needsExitRoute && !notifiedExitRoute) {
+    startNotice.close()
+    startNotice = ElNotification({
+      title: t('runtime.startingTitle'),
+      message: t('runtime.startingWithRouteMessage'),
+      type: 'info',
+      duration: 10000
+    })
+  }
+
+  // 清空日志与自动跃点调整各自独立捕获，防止局部异常跳过启动或初始通知
+  if (currentConfig?.clear_log_on_run) {
+    try {
       await clearETLogs(currentNodeKey.value.configFileName)
       info(`已清空日志: ${currentNodeKey.value.configFileName}`)
+    } catch (e) {
+      error(`运行前清空日志失败:${String(e)}`)
     }
-    if (getOsType() === 'windows' && currentConfig?.config_exit_nodes_route) {
-      ElNotification({
-        title: '开始运行',
-        message: '请稍等，正在启动并配置各项参数...',
-        type: 'info',
-        duration: 10000
-      })
+  }
+
+  if (needsExitRoute) {
+    try {
       const adapterName = await getActiveNetworkAdapter()
       if (adapterName) {
         const disabled = await disableAutoMetric(adapterName)
@@ -886,19 +979,14 @@ const startAction = async (automatic: boolean | MouseEvent = false) => {
           disabledAutoMetricAdapter.value = adapterName
         }
       }
-    } else {
-      ElNotification({
-        title: '开始运行',
-        message: '请稍等，正在启动配置...',
-        type: 'info',
-        duration: 4000
-      })
+    } catch (e) {
+      error(`启动前关闭自动跃点失败:${String(e)}`)
     }
-  } catch (e) {
-    error(`启动前关闭自动跃点失败:${String(e)}`)
   }
 
-  await runEasyTierCore(currentNodeKey.value.fileName!, auto)
+  await runEasyTierCore(currentNodeKey.value.fileName!, auto, {
+    skipWindowsDirectCheck: isWindows
+  })
     .then(async (res) => {
       if (res === 403 || res?.code === 403) {
         throw new Error(
@@ -922,6 +1010,7 @@ const startAction = async (automatic: boolean | MouseEvent = false) => {
       trayStore.setTrayTooltip('当前运行配置：' + currentNodeKey.value.configFileName)
     })
     .catch(async (e: any) => {
+      startNotice?.close()
       isStarting.value = false
       ElMessageBox({
         title: '哦豁，出错啦',
@@ -945,70 +1034,92 @@ const startAction = async (automatic: boolean | MouseEvent = false) => {
       currentNodeKeyChange()
     })
 }
+
+/** 停止当前选中的配置：立即提示进度，并在 Windows 下复用单次快照校验以减少等待。 */
 const stopAction = async () => {
+  if (isStopping.value || isStarting.value) return
+  isStopping.value = true
   info(`停止运行配置:${currentNodeKey.value.configFileName}`)
-  // 停止：递增轮询世代，旧循环与在途 CLI 结果立即失效
-  bumpLoopsGeneration()
-  let item = easyTierStore.getRunningItem(currentNodeKey.value.configFileName)
-  if (isWindows) {
-    const state = await getWindowsConfigRuntime(currentNodeKey.value.fileName!)
-    runMode.value = state.mode
-    if (state.mode !== 'direct') {
-      ElMessage.warning(
-        t(state.mode === 'service' ? 'runtime.manageService' : 'runtime.unknownBlocked')
-      )
-      return
-    }
-    const process = state.processes[0]
-    item = {
-      ...currentNodeKey.value,
-      pid: process.pid,
-      commandLine: process.commandLine || undefined
-    }
-  }
-  if (item && item.pid) {
+
+  const stopNotice = ElNotification({
+    title: t('runtime.stoppingTitle'),
+    message: t('runtime.stoppingMessage'),
+    type: 'info',
+    duration: 6000
+  })
+
+  try {
+    // 停止：递增轮询世代，旧循环与在途 CLI 结果立即失效
+    bumpLoopsGeneration()
+    let item = easyTierStore.getRunningItem(currentNodeKey.value.configFileName)
+    let windowsSnapshot: Awaited<ReturnType<typeof queryWindowsSnapshot>> | undefined
     if (isWindows) {
-      try {
-        await requireDirectStop(item.pid, item.commandLine)
-      } catch (e) {
-        ElMessage.warning(t((e as Error).message))
-        await refreshRunMode()
+      windowsSnapshot = await queryWindowsSnapshot()
+      const state = await getWindowsConfigRuntime(currentNodeKey.value.fileName!, windowsSnapshot)
+      runMode.value = state.mode
+      if (state.mode !== 'direct') {
+        stopNotice.close()
+        ElMessage.warning(
+          t(state.mode === 'service' ? 'runtime.manageService' : 'runtime.unknownBlocked')
+        )
         return
       }
+      const process = state.processes[0]
+      item = {
+        ...currentNodeKey.value,
+        pid: process.pid,
+        commandLine: process.commandLine || undefined
+      }
     }
-    const res = await killProcess(item.pid)
-    if (res) {
-      easyTierStore.setStopLoop(true)
-      await reset()
+    if (item && item.pid) {
+      if (isWindows) {
+        try {
+          await requireDirectStop(item.pid, item.commandLine, true, windowsSnapshot)
+        } catch (e) {
+          stopNotice.close()
+          ElMessage.warning(t((e as Error).message))
+          await refreshRunMode()
+          return
+        }
+      }
+      const res = await killProcess(item.pid, true, { skipWindowsDirectCheck: isWindows })
+      if (res) {
+        easyTierStore.setStopLoop(true)
+        await reset()
+        stopNotice.close()
+        ElNotification({
+          title: t('common.reminder'),
+          message: t('common.accessSuccess'),
+          type: 'success',
+          duration: 2000
+        })
+      }
+    } else {
+      easyTierStore.removeRunningList(currentNodeKey.value.configFileName)
+      await updateRunningList()
+      stopNotice.close()
       ElNotification({
         title: t('common.reminder'),
-        message: t('common.accessSuccess'),
-        type: 'success',
+        message: '当前配置未运行',
+        type: 'warning',
         duration: 2000
       })
     }
-  } else {
-    easyTierStore.removeRunningList(currentNodeKey.value.configFileName)
-    await updateRunningList()
-    ElNotification({
-      title: t('common.reminder'),
-      message: '当前配置未运行',
-      type: 'warning',
-      duration: 2000
-    })
-  }
 
-  if (disabledAutoMetricAdapter.value) {
-    try {
-      await enableAutoMetric(disabledAutoMetricAdapter.value)
-      disabledAutoMetricAdapter.value = null
-    } catch (e) {
-      error(`停止后恢复自动跃点失败:${String(e)}`)
+    if (disabledAutoMetricAdapter.value) {
+      try {
+        await enableAutoMetric(disabledAutoMetricAdapter.value)
+        disabledAutoMetricAdapter.value = null
+      } catch (e) {
+        error(`停止后恢复自动跃点失败:${String(e)}`)
+      }
     }
-  }
 
-  trayStore.setTrayTooltip(undefined)
-  easyTierStore.setStopLoop(true)
+    trayStore.setTrayTooltip(undefined)
+    easyTierStore.setStopLoop(true)
+  } finally {
+    isStopping.value = false
+  }
 }
 const reset = async () => {
   nodeInfo.value = {}
@@ -1280,70 +1391,92 @@ onDeactivated(() => {
             </div>
             <div class="flex items-center gap-8px">
               <span class="text-14px font-600 text-[var(--el-text-color-regular)]">运行状态:</span>
-              <div
-                class="flex items-center px-10px py-4px border-rd-6px transition-all duration-300 bg-[var(--el-fill-color-light)] border-1px border-solid border-[var(--el-border-color-lighter)]"
+              <RunModeHelpPopover
+                v-if="isWindows"
+                :mode="runMode"
+                show-go-config
+                placement="bottom-start"
               >
+                <template #reference>
+                  <div
+                    class="status-pill cursor-pointer"
+                    :class="`is-${statusPillTheme}`"
+                    role="button"
+                    tabindex="0"
+                    :aria-label="t('runtime.help')"
+                  >
+                    <span
+                      class="status-pill-dot"
+                      :class="{ 'animate-pulse': isLoading || runningTag }"
+                    ></span>
+                    <span class="status-pill-text">{{ statusMainText }}</span>
+                    <template v-if="statusModeSuffix">
+                      <span class="status-pill-sep">·</span>
+                      <span class="status-pill-mode">{{ statusModeSuffix }}</span>
+                    </template>
+                    <el-icon class="status-pill-help-icon" :size="14">
+                      <QuestionFilled />
+                    </el-icon>
+                  </div>
+                </template>
+              </RunModeHelpPopover>
+
+              <div v-else class="status-pill" :class="`is-${statusPillTheme}`">
                 <span
-                  class="w-8px h-8px border-rd-50% mr-8px"
-                  :class="
-                    isLoading
-                      ? 'bg-[var(--el-color-warning)] shadow-[0_0_6px_var(--el-color-warning)] animate-pulse'
-                      : runningTag
-                        ? 'bg-[var(--el-color-success)] shadow-[0_0_6px_var(--el-color-success)] animate-pulse'
-                        : 'bg-[var(--el-color-info)]'
-                  "
+                  class="status-pill-dot"
+                  :class="{ 'animate-pulse': isLoading || runningTag }"
                 ></span>
-                <span
-                  class="text-13px font-600 select-none"
-                  :class="
-                    isLoading
-                      ? 'text-[var(--el-color-warning)]'
-                      : runningTag
-                        ? 'text-[var(--el-color-success)]'
-                        : 'text-[var(--el-color-info)]'
-                  "
-                >
-                  {{
-                    isLoading
-                      ? '加载中...'
-                      : isWindows && runMode === 'unknown'
-                        ? t('runtime.unknown')
-                        : runningTag
-                          ? t('easytier.running')
-                          : t('easytier.stopping')
-                  }}
-                </span>
+                <span class="status-pill-text">{{ statusMainText }}</span>
               </div>
             </div>
-            <RunModeBadge v-if="isWindows" :mode="runMode" />
-            <span
-              v-if="isWindows && runMode === 'service'"
-              class="text-12px text-[var(--el-text-color-secondary)]"
-              >{{ t('runtime.manageService') }}</span
+
+            <el-tooltip
+              :content="startDisabledTip"
+              :disabled="!startDisabledTip"
+              placement="top"
+              :show-after="200"
             >
-            <span
-              v-if="isWindows && runMode === 'unknown'"
-              class="text-12px text-[var(--el-text-color-secondary)]"
-              >{{ t('runtime.unknownBlocked') }}</span
+              <span class="inline-flex">
+                <el-button
+                  type="success"
+                  :loading="isStarting"
+                  @click="startAction"
+                  :disabled="
+                    runningTag ||
+                    isStarting ||
+                    isStopping ||
+                    isInitializing ||
+                    (isWindows && runMode !== 'stopped')
+                  "
+                >
+                  {{ t('easytier.run') }}
+                </el-button>
+              </span>
+            </el-tooltip>
+
+            <el-tooltip
+              :content="stopDisabledTip"
+              :disabled="!stopDisabledTip"
+              placement="top"
+              :show-after="200"
             >
-            <el-button
-              type="success"
-              @click="startAction"
-              :disabled="
-                runningTag || isStarting || isInitializing || (isWindows && runMode !== 'stopped')
-              "
-            >
-              {{ t('easytier.run') }}
-            </el-button>
-            <el-button
-              type="danger"
-              @click="stopAction"
-              :disabled="
-                !runningTag || isStarting || isInitializing || (isWindows && runMode !== 'direct')
-              "
-            >
-              {{ t('easytier.stop') }}
-            </el-button>
+              <span class="inline-flex">
+                <el-button
+                  type="danger"
+                  :loading="isStopping"
+                  @click="stopAction"
+                  :disabled="
+                    !runningTag ||
+                    isStarting ||
+                    isStopping ||
+                    isInitializing ||
+                    (isWindows && runMode !== 'direct')
+                  "
+                >
+                  {{ t('easytier.stop') }}
+                </el-button>
+              </span>
+            </el-tooltip>
             <el-button type="info" plain @click="viewLogAction">
               {{ t('easytier.view_log') }}
             </el-button>
@@ -1613,6 +1746,108 @@ onDeactivated(() => {
 .switch-color {
   --el-switch-on-color: #05b900;
   --el-switch-off-color: #ec2323;
+}
+
+// 融合式运行状态胶囊（支持明暗双主题）
+.status-pill {
+  display: inline-flex;
+  padding: 5px 11px;
+  font-size: 13px;
+  line-height: 1.2;
+  background-color: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 999px;
+  transition: all 0.2s ease;
+  user-select: none;
+  align-items: center;
+  gap: 6px;
+
+  .status-pill-dot {
+    width: 8px;
+    height: 8px;
+    background-color: var(--el-color-info);
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .status-pill-text {
+    font-weight: 600;
+    color: var(--el-color-info);
+  }
+
+  .status-pill-sep {
+    color: var(--el-text-color-placeholder);
+  }
+
+  .status-pill-mode {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--el-text-color-regular);
+  }
+
+  .status-pill-help-icon {
+    margin-left: 2px;
+    color: var(--el-text-color-secondary);
+    opacity: 0.78;
+    transition:
+      opacity 0.2s ease,
+      color 0.2s ease;
+  }
+
+  &:hover,
+  &:focus-visible {
+    border-color: var(--el-border-color);
+    outline: none;
+
+    .status-pill-help-icon {
+      color: var(--el-color-primary);
+      opacity: 1;
+    }
+  }
+
+  &.is-success {
+    background-color: var(--el-color-success-light-9);
+    border-color: var(--el-color-success-light-7);
+
+    .status-pill-dot {
+      background-color: var(--el-color-success);
+      box-shadow: 0 0 6px var(--el-color-success);
+    }
+
+    .status-pill-text,
+    .status-pill-mode {
+      color: var(--el-color-success);
+    }
+  }
+
+  &.is-service {
+    background-color: var(--el-color-primary-light-9);
+    border-color: var(--el-color-primary-light-7);
+
+    .status-pill-dot {
+      background-color: var(--el-color-primary);
+      box-shadow: 0 0 6px var(--el-color-primary);
+    }
+
+    .status-pill-text,
+    .status-pill-mode {
+      color: var(--el-color-primary);
+    }
+  }
+
+  &.is-warning {
+    background-color: var(--el-color-warning-light-9);
+    border-color: var(--el-color-warning-light-7);
+
+    .status-pill-dot {
+      background-color: var(--el-color-warning);
+      box-shadow: 0 0 6px var(--el-color-warning);
+    }
+
+    .status-pill-text {
+      color: var(--el-color-warning);
+    }
+  }
 }
 
 .column-selector {

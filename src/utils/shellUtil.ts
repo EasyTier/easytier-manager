@@ -263,8 +263,15 @@ export async function executeBack(
   }
 }
 
-/** 校验并启动配置，将进程级参数同步用于各桌面平台。 */
-export async function runEasyTierCore(configFileName: string, automatic = false): Promise<any> {
+/**
+ * 校验并启动配置，将进程级参数同步用于各桌面平台。
+ * 当调用方刚完成 Windows 直接启动校验时，可传入 skipWindowsDirectCheck 避免重复扫描。
+ */
+export async function runEasyTierCore(
+  configFileName: string,
+  automatic = false,
+  options?: { skipWindowsDirectCheck?: boolean }
+): Promise<any> {
   try {
     // 启动前校验配置文件，避免无效配置反复启动失败
     const checkResult = await prepareConfigForRun(configFileName)
@@ -303,7 +310,9 @@ export async function runEasyTierCore(configFileName: string, automatic = false)
       args.push('--rpc-portal', rpcPortal)
     }
 
-    if ((await getPlatform()) === 'windows') await requireDirectStart(configFileName, automatic)
+    if (!options?.skipWindowsDirectCheck && (await getPlatform()) === 'windows') {
+      await requireDirectStart(configFileName, automatic)
+    }
     const res = await invoke('run_command', {
       program,
       args
@@ -488,12 +497,18 @@ export async function runCmd(args: string[]): Promise<any> {
  * await killProcess(1234, true)
  * ```
  */
-export async function killProcess(pid: number, force: boolean = true): Promise<boolean> {
+export async function killProcess(
+  pid: number,
+  force: boolean = true,
+  options?: { skipWindowsDirectCheck?: boolean }
+): Promise<boolean> {
   try {
     const platform = await getPlatform()
-    // Windows 使用 taskkill 命令
+    // Windows 使用 taskkill 命令；若调用方刚完成直接停止校验则可复用结果
     if (platform === 'windows') {
-      await requireDirectStop(pid, undefined, false)
+      if (!options?.skipWindowsDirectCheck) {
+        await requireDirectStop(pid, undefined, false)
+      }
       const args = force ? ['/F', '/PID', pid.toString()] : ['/PID', pid.toString()]
       const result = await Command.create('taskkill', args, { encoding: 'gbk' }).execute()
       if (result.code !== 0) return false

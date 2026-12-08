@@ -1,5 +1,6 @@
 <script setup lang="tsx">
 import RunModeBadge from '@/components/RunModeBadge.vue'
+import RunModeHelpPopover from '@/components/RunModeHelpPopover.vue'
 import {
   queryWindowsSnapshot,
   getWindowsConfigRuntime,
@@ -11,6 +12,7 @@ import { Dialog } from '@/components/Dialog'
 import DefaultData from '@/constants/defaultData'
 import { CONFIG_PATH, PREFIX_SVC } from '@/constants/easytier'
 import { useI18n } from '@/hooks/web/useI18n'
+import { useStorage } from '@/hooks/web/useStorage'
 import { useEasyTierStore } from '@/store/modules/easytier'
 import type { EasyTierFormData } from '@/types/formTypes'
 import { prepareConfigForRun, saveCompatibleConfig } from '@/utils/configCheckUtil'
@@ -37,19 +39,34 @@ import {
   saveServiceInstallConfig
 } from '@/utils/serviceConfigUtil'
 import { getCurrentUsername, getHostname, getOsType } from '@/utils/sysUtil'
+import { Close, InfoFilled } from '@element-plus/icons-vue'
 import { join } from '@tauri-apps/api/path'
 import { attachConsole, info } from '@tauri-apps/plugin-log'
 import { ElMessageBox, ElNotification } from 'element-plus'
 import { cloneDeep } from 'lodash-es'
 import * as toml from 'smol-toml'
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { usePageRefresh } from '@/hooks/web/usePageRefresh'
 import Form from './Form.vue'
 
 defineOptions({ name: 'UserConfig' })
 
 const { t } = useI18n()
+const { getStorage, setStorage } = useStorage('localStorage')
 const easyTierStore = useEasyTierStore()
+const NOTICE_COLLAPSED_KEY = 'config.windowsNoticeCollapsed'
+/** Windows 顶部紧凑提示条是否被用户收起（收起后自动在工具栏保留说明入口） */
+const noticeCollapsed = ref(getStorage(NOTICE_COLLAPSED_KEY) === 'true')
+const setNoticeCollapsed = (collapsed: boolean) => {
+  noticeCollapsed.value = collapsed
+  setStorage(NOTICE_COLLAPSED_KEY, String(collapsed))
+}
+/** 根据顶部提示条显隐自适应表格高度，充分利用主体空间 */
+const tableHeight = computed(() =>
+  easyTierStore.os === 'windows' && !noticeCollapsed.value
+    ? 'calc(100vh - 250px)'
+    : 'calc(100vh - 205px)'
+)
 const currentPage = ref(1)
 const pageSize = ref(10)
 const total = ref(0)
@@ -673,22 +690,35 @@ const uninstallServiceHandle = async (row: any) => {
   })
 }
 const serviceActionBusy = ref(false)
+/** 执行 Windows 服务启停操作：点击后立即给出初始进度通知，结束后替换为结果提示。 */
 const serviceAction = async (row: RunningItem, action: 'start' | 'stop') => {
   if (serviceActionBusy.value) return
   serviceActionBusy.value = true
+  const pendingNotice = ElNotification({
+    title: t(action === 'start' ? 'runtime.serviceStartingTitle' : 'runtime.serviceStoppingTitle'),
+    message: t(
+      action === 'start' ? 'runtime.serviceStartingMessage' : 'runtime.serviceStoppingMessage'
+    ),
+    type: 'info',
+    duration: 6000
+  })
   try {
     await changeWindowsService(row.fileName || row.configFileName + '.toml', action)
+    pendingNotice.close()
     ElNotification({
       title: t('common.reminder'),
       message: t('runtime.serviceActionSent'),
-      type: 'success'
+      type: 'success',
+      duration: 4000
     })
   } catch (e) {
+    pendingNotice.close()
     const key = (e as Error).message
     ElNotification({
       title: t('common.reminder'),
       message: t(key.startsWith('runtime.') ? key : 'runtime.unknownBlocked'),
-      type: 'warning'
+      type: 'warning',
+      duration: 5000
     })
   } finally {
     await checkServiceStatus()
@@ -741,7 +771,7 @@ usePageRefresh(async (first) => {
 <template>
   <div class="flex w-100% h-100%">
     <ContentWrap class="flex-[3]">
-      <div class="flex items-center justify-between gap-12px mb-15px">
+      <div class="flex items-center justify-between gap-12px mb-12px flex-wrap">
         <div class="flex">
           <el-button-group>
             <el-button type="primary" @click="AddAction">
@@ -758,7 +788,43 @@ usePageRefresh(async (first) => {
             </el-button>
           </el-button-group>
         </div>
-        <div class="flex">
+        <div class="flex items-center gap-8px">
+          <el-popover
+            v-if="easyTierStore.os === 'windows' && noticeCollapsed"
+            :trigger="['hover', 'click']"
+            :width="400"
+            placement="bottom-end"
+          >
+            <template #reference>
+              <el-button type="info" plain>
+                <el-icon class="mr-4px">
+                  <InfoFilled />
+                </el-icon>
+                {{ t('runtime.usageGuide') }}
+              </el-button>
+            </template>
+            <div class="config-guide-popover">
+              <div class="config-guide-title">{{ t('runtime.usageGuide') }}</div>
+              <div class="config-guide-item">
+                <div class="config-guide-item-title">{{ t('runtime.pathTitle') }}</div>
+                <p class="config-guide-item-desc">{{ t('runtime.pathHint') }}</p>
+              </div>
+              <div class="config-guide-item">
+                <div class="config-guide-item-title">{{ t('runtime.direct') }}</div>
+                <p class="config-guide-item-desc">{{ t('runtime.workbenchHint') }}</p>
+              </div>
+              <div class="config-guide-item">
+                <div class="config-guide-item-title">{{ t('runtime.service') }}</div>
+                <p class="config-guide-item-desc">{{ t('runtime.serviceHint') }}</p>
+              </div>
+              <div class="config-guide-footer">
+                <el-button type="primary" link size="small" @click="setNoticeCollapsed(false)">
+                  {{ t('runtime.showNotice') }}
+                </el-button>
+              </div>
+            </div>
+          </el-popover>
+
           <el-button type="success" plain @click="refreshAction">
             <Icon icon="ep:refresh" class="mr-4px" />
             {{ t('common.refresh') }}
@@ -766,19 +832,54 @@ usePageRefresh(async (first) => {
         </div>
       </div>
 
-      <div>
-        <el-text v-if="easyTierStore.os === 'windows'" type="info" effect="dark"
-          >{{ t('runtime.pathHint') }}
-        </el-text>
-        <template v-if="easyTierStore.os === 'windows'">
-          <p class="text-12px my-4px">{{ t('runtime.workbenchHint') }}</p>
-          <p class="text-12px my-4px">{{ t('runtime.serviceHint') }}</p>
-        </template>
+      <div v-if="easyTierStore.os === 'windows' && !noticeCollapsed" class="config-notice-bar">
+        <div class="config-notice-main">
+          <el-icon class="config-notice-icon" :size="15">
+            <InfoFilled />
+          </el-icon>
+          <span class="config-notice-text">{{ t('runtime.configNoticeBrief') }}</span>
+        </div>
+        <div class="config-notice-actions">
+          <el-popover :trigger="['hover', 'click']" :width="400" placement="bottom-end">
+            <template #reference>
+              <el-button type="primary" link size="small" class="config-notice-detail-btn">
+                {{ t('runtime.viewDetails') }}
+              </el-button>
+            </template>
+            <div class="config-guide-popover">
+              <div class="config-guide-title">{{ t('runtime.usageGuide') }}</div>
+              <div class="config-guide-item">
+                <div class="config-guide-item-title">{{ t('runtime.pathTitle') }}</div>
+                <p class="config-guide-item-desc">{{ t('runtime.pathHint') }}</p>
+              </div>
+              <div class="config-guide-item">
+                <div class="config-guide-item-title">{{ t('runtime.direct') }}</div>
+                <p class="config-guide-item-desc">{{ t('runtime.workbenchHint') }}</p>
+              </div>
+              <div class="config-guide-item">
+                <div class="config-guide-item-title">{{ t('runtime.service') }}</div>
+                <p class="config-guide-item-desc">{{ t('runtime.serviceHint') }}</p>
+              </div>
+            </div>
+          </el-popover>
+          <el-tooltip :content="t('runtime.hideNotice')" placement="top" :show-after="300">
+            <button
+              type="button"
+              class="config-notice-close"
+              :aria-label="t('runtime.hideNotice')"
+              @click="setNoticeCollapsed(true)"
+            >
+              <el-icon :size="13">
+                <Close />
+              </el-icon>
+            </button>
+          </el-tooltip>
+        </div>
       </div>
 
       <el-table
         :data="easyTierStore.configList"
-        height="calc(100vh - 280px)"
+        :height="tableHeight"
         table-layout="fixed"
         empty-text="No Data"
         border
@@ -807,13 +908,19 @@ usePageRefresh(async (first) => {
         </el-table-column>
         <el-table-column
           v-if="easyTierStore.os === 'windows'"
-          :label="t('runtime.label')"
-          width="155"
+          width="135"
+          header-align="center"
           align="center"
         >
-          <template #default="{ row }"
-            ><RunModeBadge :mode="row.runMode || 'unknown'" :show-label="false"
-          /></template>
+          <template #header>
+            <span class="inline-flex items-center justify-center gap-4px">
+              <span>{{ t('runtime.label') }}</span>
+              <RunModeHelpPopover :icon-size="14" />
+            </span>
+          </template>
+          <template #default="{ row }">
+            <RunModeBadge :mode="row.runMode || 'unknown'" :show-label="false" :show-help="false" />
+          </template>
         </el-table-column>
         <el-table-column
           prop="serviceStatus"
@@ -1074,6 +1181,114 @@ usePageRefresh(async (first) => {
 </template>
 
 <style lang="less" scoped>
+.config-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 12px;
+  margin-bottom: 10px;
+  background-color: var(--el-color-primary-light-9);
+  border: 1px solid var(--el-color-primary-light-7);
+  border-radius: 6px;
+}
+
+.config-notice-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.config-notice-icon {
+  color: var(--el-color-primary);
+  flex-shrink: 0;
+}
+
+.config-notice-text {
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--el-text-color-regular);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.config-notice-detail-btn {
+  padding: 0 2px;
+  font-size: 12px;
+}
+
+.config-notice-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: var(--el-text-color-secondary);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  transition:
+    color 0.2s ease,
+    background-color 0.2s ease;
+
+  &:hover {
+    color: var(--el-text-color-primary);
+    background-color: var(--el-fill-color);
+  }
+}
+
+.config-guide-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.config-guide-title {
+  padding-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.config-guide-item {
+  padding: 8px 10px;
+  background-color: var(--el-fill-color-light);
+  border-radius: 6px;
+}
+
+.config-guide-item-title {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.config-guide-item-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-regular);
+}
+
+.config-guide-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 6px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
 .config-table {
   :deep(.el-table__header) {
     th {

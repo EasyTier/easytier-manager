@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import RunModeBadge from '@/components/RunModeBadge.vue'
+import RunModeHelpPopover from '@/components/RunModeHelpPopover.vue'
 import { requireDirectStop } from '@/utils/windowsRuntime'
 import { getOsType } from '@/utils/sysUtil'
 import { ContentWrap } from '@/components/ContentWrap'
@@ -427,23 +428,31 @@ const openWorkbenchByConfigName = (configFileName?: string) => {
 }
 
 /**
- * 停止指定实例
+ * 停止指定实例：点击后立即提示停止中，并在 Windows 校验通过后复用结果避免重复扫描。
  */
 const stopInstance = async (inst: CoreProcessInstance) => {
   if (!inst.pid) {
     ElMessage.warning(t('easytier.stopping'))
     return
   }
+  const stopNotice = ElNotification({
+    title: t('runtime.stoppingTitle'),
+    message: t('runtime.stoppingMessage'),
+    type: 'info',
+    duration: 6000
+  })
   if (isWindows) {
     try {
       await requireDirectStop(inst.pid, inst.commandLine)
     } catch (e) {
+      stopNotice.close()
       ElMessage.warning(t((e as Error).message))
       await refreshAll({ manual: true })
       return
     }
   }
-  const ok = await killProcess(inst.pid)
+  const ok = await killProcess(inst.pid, true, { skipWindowsDirectCheck: isWindows })
+  stopNotice.close()
   if (ok) {
     ElNotification({
       title: t('common.reminder'),
@@ -488,6 +497,13 @@ onDeactivated(() => {
           </el-tag>
           <span class="text-12px text-[var(--el-text-color-secondary)]">
             {{ t('common.refresh') }} {{ easyTierStore.refreshInterval }}s
+          </span>
+          <span
+            v-if="isWindows"
+            class="inline-flex items-center gap-4px text-12px text-[var(--el-text-color-secondary)]"
+          >
+            <span>{{ t('runtime.label') }}</span>
+            <RunModeHelpPopover show-go-config :icon-size="14" />
           </span>
         </div>
         <el-button type="primary" :loading="manualRefreshing" @click="handleManualRefresh">
@@ -534,6 +550,12 @@ onDeactivated(() => {
                     <el-tag type="success" size="small" effect="dark">
                       {{ t('easytier.running') }}
                     </el-tag>
+                    <RunModeBadge
+                      v-if="isWindows"
+                      :mode="card.runMode || 'unknown'"
+                      :show-label="false"
+                      :show-help="false"
+                    />
                     <el-tag v-if="card.loading" type="warning" size="small">loading</el-tag>
                     <el-tag v-if="card.lastError" type="danger" size="small">
                       {{ card.lastError }}
@@ -556,7 +578,6 @@ onDeactivated(() => {
                   <el-button type="primary" size="small" @click="openWorkbench(card)">
                     {{ t('workplace.openWorkbench') }}
                   </el-button>
-                  <RunModeBadge v-if="isWindows" :mode="card.runMode || 'unknown'" />
                   <el-button
                     v-if="isWindows && card.runMode === 'service'"
                     type="primary"
