@@ -89,12 +89,17 @@ export async function requireDirectStart(fileName: string, automatic = false) {
   if (reason) throw new Error(reason)
 }
 
+/**
+ * 校验目标 PID 是否为允许直接终止的 EasyTier 进程。
+ * 可选复用调用方刚采集的 WindowsSnapshot，避免单次停止操作重复拉起 PowerShell 全量扫描。
+ */
 export async function requireDirectStop(
   pid: number,
   expectedCommandLine?: string,
-  coreOnly = true
+  coreOnly = true,
+  existingSnapshot?: WindowsSnapshot
 ) {
-  const snapshot = await queryWindowsSnapshot()
+  const snapshot = existingSnapshot || (await queryWindowsSnapshot())
   const process = snapshot.processes.find((p) => p.pid === pid)
   if (
     !coreOnly &&
