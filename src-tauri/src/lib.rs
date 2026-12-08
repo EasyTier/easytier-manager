@@ -74,59 +74,76 @@ async fn check_cold_start(app: tauri::AppHandle) -> bool {
     is_cold
 }
 
+/// 执行 CLI 命令并返回标准输出；在后台线程池运行，避免阻塞前端主线程。
 #[tauri::command(rename_all = "snake_case")]
-fn run_cli(app: AppHandle, program: String, args: Vec<String>) -> String {
-    #[cfg(target_os = "macos")]
-    let program = match (|| -> Result<String, String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("failed to locate application data directory: {error}"))?;
-        let expected = data_dir.join("resource/current/easytier-cli");
-        let requested = Path::new(&program)
-            .canonicalize()
-            .map_err(|error| format!("failed to resolve CLI path: {error}"))?;
-        let expected = expected
-            .canonicalize()
-            .map_err(|error| format!("failed to resolve managed CLI path: {error}"))?;
-        if requested != expected {
-            return Err("CLI path is outside the managed core directory".to_string());
-        }
-        Ok(expected.to_string_lossy().to_string())
-    })() {
-        Ok(program) => program,
-        Err(error) => return format!("Error: {error}"),
-    };
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
+async fn run_cli(app: AppHandle, program: String, args: Vec<String>) -> String {
+    match tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let program = match (|| -> Result<String, String> {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| format!("failed to locate application data directory: {error}"))?;
+            let expected = data_dir.join("resource/current/easytier-cli");
+            let requested = Path::new(&program)
+                .canonicalize()
+                .map_err(|error| format!("failed to resolve CLI path: {error}"))?;
+            let expected = expected
+                .canonicalize()
+                .map_err(|error| format!("failed to resolve managed CLI path: {error}"))?;
+            if requested != expected {
+                return Err("CLI path is outside the managed core directory".to_string());
+            }
+            Ok(expected.to_string_lossy().to_string())
+        })() {
+            Ok(program) => program,
+            Err(error) => return format!("Error: {error}"),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = app;
 
-    match command_output(&program, &args) {
-        Ok(output) => {
-            // 将输出转换为字符串并返回
-            match String::from_utf8(output.stdout) {
-                Ok(result) => result,
-                Err(e) => format!("Error decoding output: {}", e), // 返回解码错误信息
+        match command_output(&program, &args) {
+            Ok(output) => {
+                // 将输出转换为字符串并返回
+                match String::from_utf8(output.stdout) {
+                    Ok(result) => result,
+                    Err(e) => format!("Error decoding output: {}", e), // 返回解码错误信息
+                }
+            }
+            Err(e) => {
+                println!("Failed to execute process: {}", e);
+                format!("Error: {}", e) // 返回错误信息
             }
         }
-        Err(e) => {
-            println!("Failed to execute process: {}", e);
-            return format!("Error: {}", e); // 返回错误信息
-        }
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => format!("Error: CLI task failed: {e}"),
     }
 }
 
+/// 在后台启动外部进程并返回 PID；启动失败时返回 Err，避免前端误判为成功。
 #[tauri::command(rename_all = "snake_case")]
-fn run_command(program: String, args: Vec<String>) -> String {
-    match command_spawn(&program, &args) {
+async fn run_command(program: String, args: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || match command_spawn(&program, &args) {
         Ok(child) => {
             let pid = child.id(); // 获取进程ID
-            return pid.to_string(); // 返回进程ID
+            // 非 Windows 平台需要回收退出后的子进程，避免留下僵尸进程
+            #[cfg(not(target_os = "windows"))]
+            std::thread::spawn(move || {
+                let mut child = child;
+                let _ = child.wait();
+            });
+            Ok(pid.to_string()) // 返回进程ID
         }
         Err(e) => {
             println!("Failed to execute process: {}", e);
-            return format!("Error: {}", e); // 返回错误信息
+            Err(format!("Failed to execute process: {e}"))
         }
-    };
+    })
+    .await
+    .map_err(|e| format!("failed to spawn process task: {e}"))?
 }
 
 #[derive(Debug, Serialize)]
@@ -139,60 +156,71 @@ struct CheckConfigResult {
 
 /// 校验配置并返回退出码；未提供配置路径时只读取内核帮助以识别能力。
 #[tauri::command]
-fn check_config(
+async fn check_config(
     app: AppHandle,
     program: String,
     config_path: Option<String>,
     process_args: Option<Vec<String>>,
 ) -> CheckConfigResult {
-    #[cfg(target_os = "macos")]
-    let program = match (|| -> Result<String, String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("failed to locate application data directory: {error}"))?;
-        let expected = data_dir.join("resource/current/easytier-core");
-        let requested = Path::new(&program)
-            .canonicalize()
-            .map_err(|error| format!("failed to resolve core path: {error}"))?;
-        let expected = expected
-            .canonicalize()
-            .map_err(|error| format!("failed to resolve managed core path: {error}"))?;
-        if requested != expected {
-            return Err("core path is outside the managed core directory".to_string());
-        }
-        Ok(expected.to_string_lossy().to_string())
-    })() {
-        Ok(program) => program,
-        Err(error) => {
-            return CheckConfigResult {
+    match tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let program = match (|| -> Result<String, String> {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| format!("failed to locate application data directory: {error}"))?;
+            let expected = data_dir.join("resource/current/easytier-core");
+            let requested = Path::new(&program)
+                .canonicalize()
+                .map_err(|error| format!("failed to resolve core path: {error}"))?;
+            let expected = expected
+                .canonicalize()
+                .map_err(|error| format!("failed to resolve managed core path: {error}"))?;
+            if requested != expected {
+                return Err("core path is outside the managed core directory".to_string());
+            }
+            Ok(expected.to_string_lossy().to_string())
+        })() {
+            Ok(program) => program,
+            Err(error) => {
+                return CheckConfigResult {
+                    code: -1,
+                    stdout: String::new(),
+                    stderr: error,
+                }
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = app;
+
+        let args = match config_path {
+            Some(path) => {
+                let mut args = vec!["--check-config".to_string(), "-c".to_string(), path];
+                args.extend(process_args.unwrap_or_default());
+                args
+            }
+            None => vec!["--help".to_string()],
+        };
+        match command_output(&program, &args) {
+            Ok(output) => CheckConfigResult {
+                code: output.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            },
+            Err(e) => CheckConfigResult {
                 code: -1,
                 stdout: String::new(),
-                stderr: error,
-            }
+                stderr: format!("failed to execute core: {e}"),
+            },
         }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
-
-    let args = match config_path {
-        Some(path) => {
-            let mut args = vec!["--check-config".to_string(), "-c".to_string(), path];
-            args.extend(process_args.unwrap_or_default());
-            args
-        }
-        None => vec!["--help".to_string()],
-    };
-    match command_output(&program, &args) {
-        Ok(output) => CheckConfigResult {
-            code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        },
+    })
+    .await
+    {
+        Ok(result) => result,
         Err(e) => CheckConfigResult {
             code: -1,
             stdout: String::new(),
-            stderr: format!("failed to execute core: {e}"),
+            stderr: format!("config check task failed: {e}"),
         },
     }
 }
@@ -393,9 +421,9 @@ pub(crate) fn run_osascript(lines: &[&str], args: &[String]) -> Result<String, S
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// 通过系统授权启动受管理内核，将附加进程参数逐个安全引用。
+/// 通过系统授权启动受管理内核，在后台线程池执行以避免阻塞 macOS 主线程。
 #[tauri::command]
-fn start_core_macos(
+async fn start_core_macos(
     app: AppHandle,
     config_file_name: String,
     log_level: String,
@@ -413,40 +441,47 @@ fn start_core_macos(
     }
     #[cfg(target_os = "macos")]
     {
-        validate_config_file_name(&config_file_name)?;
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("failed to locate application data directory: {error}"))?;
-        let core = ensure_child_path(&data_dir, &data_dir.join("resource/current/easytier-core"))?;
-        let config = ensure_child_path(&data_dir, &data_dir.join("config").join(config_file_name))?;
-        let logs = data_dir.join("logs");
-        std::fs::create_dir_all(&logs)
-            .map_err(|error| format!("failed to create log directory: {error}"))?;
-        if !matches!(
-            log_level.as_str(),
-            "off" | "error" | "warn" | "info" | "debug" | "trace"
-        ) {
-            return Err("invalid log level".to_string());
-        }
-        let mut args = vec![
-            core.to_string_lossy().to_string(),
-            logs.to_string_lossy().to_string(),
-            log_level,
-            config.to_string_lossy().to_string(),
-            rpc_portal.unwrap_or_default(),
-            log_size.map(|v| v.to_string()).unwrap_or_default(),
-            log_count.map(|v| v.to_string()).unwrap_or_default(),
-        ];
-        args.extend(process_args.unwrap_or_default());
-        // 首次调用会通过系统授权拉起常驻 root helper，之后复用该授权，
-        // 不再每次启动内核都弹密码框。
-        macos_helper::start_core(&args, &data_dir)
+        tauri::async_runtime::spawn_blocking(move || {
+            validate_config_file_name(&config_file_name)?;
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| format!("failed to locate application data directory: {error}"))?;
+            let core =
+                ensure_child_path(&data_dir, &data_dir.join("resource/current/easytier-core"))?;
+            let config =
+                ensure_child_path(&data_dir, &data_dir.join("config").join(config_file_name))?;
+            let logs = data_dir.join("logs");
+            std::fs::create_dir_all(&logs)
+                .map_err(|error| format!("failed to create log directory: {error}"))?;
+            if !matches!(
+                log_level.as_str(),
+                "off" | "error" | "warn" | "info" | "debug" | "trace"
+            ) {
+                return Err("invalid log level".to_string());
+            }
+            let mut args = vec![
+                core.to_string_lossy().to_string(),
+                logs.to_string_lossy().to_string(),
+                log_level,
+                config.to_string_lossy().to_string(),
+                rpc_portal.unwrap_or_default(),
+                log_size.map(|v| v.to_string()).unwrap_or_default(),
+                log_count.map(|v| v.to_string()).unwrap_or_default(),
+            ];
+            args.extend(process_args.unwrap_or_default());
+            // 首次调用会通过系统授权拉起常驻 root helper，之后复用该授权，
+            // 不再每次启动内核都弹密码框。
+            macos_helper::start_core(&args, &data_dir)
+        })
+        .await
+        .map_err(|error| format!("macOS start task failed: {error}"))?
     }
 }
 
+/// 通过常驻 root helper 停止受管内核，在后台线程池执行以避免阻塞 macOS 主线程。
 #[tauri::command]
-fn stop_core_macos(app: AppHandle, pid: u32, force: bool) -> Result<(), String> {
+async fn stop_core_macos(app: AppHandle, pid: u32, force: bool) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, pid, force);
@@ -457,11 +492,15 @@ fn stop_core_macos(app: AppHandle, pid: u32, force: bool) -> Result<(), String> 
         if pid <= 1 {
             return Err("invalid process id".to_string());
         }
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|error| format!("failed to locate application data directory: {error}"))?;
-        macos_helper::stop_core(pid, force, &data_dir)
+        tauri::async_runtime::spawn_blocking(move || {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| format!("failed to locate application data directory: {error}"))?;
+            macos_helper::stop_core(pid, force, &data_dir)
+        })
+        .await
+        .map_err(|error| format!("macOS stop task failed: {error}"))?
     }
 }
 
@@ -506,25 +545,31 @@ fn open_terminal_macos(action: String, host: String, port: Option<u16>) -> Resul
     }
 }
 
+/// 枚举 Unix 平台正在运行的 easytier-core 进程；使用 -ww 防止非 TTY 下截断长命令行。
 #[tauri::command]
-fn list_core_processes() -> Result<Vec<ProcessInfo>, String> {
+async fn list_core_processes() -> Result<Vec<ProcessInfo>, String> {
     #[cfg(target_os = "windows")]
     {
         return Err("native process enumeration is only used on Unix".to_string());
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let output = Command::new("/bin/ps")
-            .args(["-axo", "pid=,rss=,comm=,args="])
-            .output()
-            .map_err(|error| format!("failed to enumerate processes: {error}"))?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(parse_process_line)
-            .collect())
+        tauri::async_runtime::spawn_blocking(|| {
+            // 使用 -ww 防止非 TTY 下命令行按 80 列截断，且仅输出 args= 避免重复携带 comm= 路径
+            let output = Command::new("/bin/ps")
+                .args(["-awwxo", "pid=,rss=,args="])
+                .output()
+                .map_err(|error| format!("failed to enumerate processes: {error}"))?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+            }
+            Ok(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(parse_process_line)
+                .collect())
+        })
+        .await
+        .map_err(|error| format!("process enumeration task failed: {error}"))?
     }
 }
 
@@ -748,19 +793,22 @@ mod tests {
     #[test]
     fn parses_easytier_process_line() {
         let process = parse_process_line(
-            "  123 2048 /Users/test/Lib /Users/test/Library/Application Support/easytier-manager-pro/resource/current/easytier-core --config-file /Users/test/Library/Application Support/easytier-manager-pro/config/office.toml",
+            "  123 2048 /Users/test/Library/Application Support/easytier-manager-pro/resource/current/easytier-core --config-file /Users/test/Library/Application Support/easytier-manager-pro/config/office.toml --rpc-portal 127.0.0.1:15888",
         )
         .unwrap();
         assert_eq!(process.pid, 123);
         assert_eq!(process.memory, 2 * 1024 * 1024);
         assert_eq!(process.name, "easytier-core");
-        assert!(process.path.ends_with("resource/current/easytier-core"));
+        assert_eq!(
+            process.path,
+            "/Users/test/Library/Application Support/easytier-manager-pro/resource/current/easytier-core"
+        );
         assert_eq!(process.config_file_name.as_deref(), Some("office"));
         assert_eq!(process.file_name.as_deref(), Some("office.toml"));
         assert!(process
             .command_line
             .contains("easytier-core --config-file /Users/test/Library/Application Support"));
-        assert!(parse_process_line("1 512 /sbin/launchd /sbin/launchd").is_none());
+        assert!(parse_process_line("1 512 /sbin/launchd").is_none());
     }
 
     #[cfg(target_os = "macos")]

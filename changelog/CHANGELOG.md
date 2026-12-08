@@ -31,6 +31,16 @@ by @leyteris in [#55](https://github.com/EasyTier/easytier-manager/pull/55)
 
 > 注意：macOS Helper 在应用退出后仍可继续运行，但系统重启后需要重新进行授权。
 
+### 修复核心进程启停状态与错误反馈
+
+- 统一启停防重入校验，配置锁定并快照目标配置避免状态串台
+- 停止失败时返回真实原因并恢复状态轮询，不再静默吞错
+- 终止进程改为返回详细结果，运行失败直接抛出错误
+- 后台线程执行 CLI 与进程启动，避免阻塞 macOS 主线程
+- 启动前检查同配置重复实例并探测秒退，减少误报启动成功
+- 网卡自动跃点按配置隔离记录，避免跨配置误恢复
+- 收紧 helper 套接字权限并校验 uid 解析失败场景
+
 ## 🛠️ 问题修复与稳定性优化
 
 ### macOS 与配置处理
@@ -54,6 +64,54 @@ by @leyteris in [#55](https://github.com/EasyTier/easytier-manager/pull/55)
 
 
 
+2026年12月8日23:58:06
+fix: 修复核心进程启停状态与错误反馈
+
+- 统一启停防重入校验，配置锁定并快照目标配置避免状态串台
+- 停止失败时返回真实原因并恢复状态轮询，不再静默吞错
+- 终止进程改为返回详细结果，运行失败直接抛出错误
+- 后台线程执行 CLI 与进程启动，避免阻塞 macOS 主线程
+- 启动前检查同配置重复实例并探测秒退，减少误报启动成功
+- 网卡自动跃点按配置隔离记录，避免跨配置误恢复
+- 收紧 helper 套接字权限并校验 uid 解析失败场景
+
+
+主要改动
+
+第一批：通用运行/停止逻辑 & Windows 机制
+
+1. 工作台启停状态机与快照复用（src/views/index/index.vue）
+   - 配置锁定与快照：<ElSelect> 在 isStarting || isStopping 期间禁用；startAction / stopAction 入口校验并快照
+     targetConfig，避免未选配置或操作期间切换配置导致状态串台；清理合并残留注释代码。
+   - 合并 Windows 重复全量扫描：updateRunningList() 在 Windows 下单次采集 WindowsSnapshot 并同时用于 refreshRulistRunningCoreInstances({ windowsSnapshot: snapshot })，且 startAction 成功后移除 .finally() 里冗余的
+     currentNodeKeyChange()（单次启动的 PowerShell CIM 全量扫描由 5 次降至 2 次）。
+   - 隔离启动后刷新异常：startAction 全程包裹在 try/catch/finally 中确保 isStarting 必定复位；启动成功后的 updateRunningList()异常独立捕获，不再把已成功启动的内核误报为启动失败或误恢复自动跃点。
+   - 修复 stopAction 停止失败与 stopped 误报：
+     - 改用 killProcessDetailed()，停止失败时立即关闭 stopNotice 并弹出包含真实原因的错误通知，重新同步状态并在进程仍存活时恢复轮询（不再静默吞错或把界面停死）。
+     - Windows 下 state.mode === 'stopped' 时按「当前配置未运行」清理状态并提示，不再误报 runtime.unknownBlocked。
+     - 仅在安全守卫校验通过后才 bumpLoopsGeneration()，避免误停 service 模式的只读轮询；停止成功后增加短暂等待（100ms/200ms）再刷新，减少进程表尚未回收造成的回弹。
+   - 网卡自动跃点按配置隔离：disabledAutoMetricAdapter 改为按 configFileName 映射的 disabledAutoMetricAdapters，避免停止配置 B 时误恢复配置 A 依赖的网卡自动跃点。
+2. run_command 失败透传与进程终止增强（src-tauri/src/lib.rs、src/utils/shellUtil.ts）
+   - run_command 返回值由 String 改为 Result<String, String>，启动失败直接 reject（前端同时保留 "Error:" 前缀双保险校验）；非 Windows 平台为子进程起回收线程避免僵尸进程。
+   - shellUtil.ts 新增 killProcessDetailed() 返回 { ok, error }（killProcess() 保持原布尔签名兼容）；listRunningCoreInstances() 支持复用调用方传入的 windowsSnapshot。
+   - stopAllNodes() 在 Windows 下复用单次快照并检测 service 模式内核，存在运行中服务时给出明确提示（需先在配置页停止对应服务）。
+3. 运行总览 & Web 控制台停止修复（src/views/overview/index.vue、src/views/configWeb/index.vue）
+   - overview/index.vue 的 stopInstance 按 PID 增加 stoppingPids 防重入和按钮 loading 态，失败时展示真实错误信息（兜底 easytier.stopError，不再误显「查询失败」）。
+   - configWeb/index.vue 的 stopWeb / stopConsole 改用 killProcessDetailed() 判断真实成功状态（修复原 .then().catch() 对 boolean 永远走成功的问题），并在 stopConsole 传入 { coreProcess: false } 兼容 macOS 停止普通用户启动的 easytier-web。
+
+---
+
+第二批：macOS 运行与停止机制
+
+1. 避免阻塞 macOS 主线程（src-tauri/src/lib.rs）
+   - start_core_macos、stop_core_macos、list_core_processes、run_cli、check_config、run_command 均改为 async fn + tauri::async_runtime::spawn_blocking，避免授权弹窗等待或子进程执行阻塞 AppKit 主线程。
+2. 修复 list_core_processes 非 TTY 截断（src-tauri/src/lib.rs）
+   - /bin/ps 参数改为 -awwxo pid=,rss=,args=，补齐 -ww 避免长路径被 80 列截断并去除重复的 comm= 列，同步更新单元测试 parses_easytier_process_line。
+3. 加固 macos_helper 与入口校验（src-tauri/src/macos_helper.rs、src-tauri/src/main.rs、src/utils/shellUtil.ts）
+   - killProcessDetailed 在 macOS 下按 coreProcess !== false 区分：受管内核走 stop_core_macos，普通进程（如 easytier-web）走普通 kill。
+   - start_core_as_root 增加同配置防重检查与 150ms 短存活探测（秒退时直接返回带退出码的错误，不再静默报成功）。
+   - stop_core_as_root 对已退出的 PID（ESRCH）按幂等成功返回，并在发送信号后短暂轮询等待退出（最多 1.2s，客户端 IO_TIMEOUT 同步放宽至 5s），减少 UI 回弹。
+   - serve() 在 UnixListener::bind 前临时收紧 umask(0o077) 消除 socket 默认权限暴露窗口；main.rs 在解析 --macos-helper* 的 uid 失败时直接返回，不再默认回退到 0。
 
 
 

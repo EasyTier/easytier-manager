@@ -149,7 +149,7 @@ defineExpose({ updateOptions })
     :style="monacoEditorStyle"
     @input="handleFallbackInput"
     @blur="emits('blur')"
-  />
+  ></textarea>
   <div v-else ref="monacoEditorRef" :style="monacoEditorStyle"></div>
 </template>
 

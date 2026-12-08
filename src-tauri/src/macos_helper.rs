@@ -26,8 +26,10 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const HELPER_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const START_STABILITY_WINDOW: Duration = Duration::from_millis(150);
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// 保证一批并发的启动/停止请求最多只弹一次系统授权框。
 static HELPER_LOCK: Mutex<()> = Mutex::new(());
@@ -348,8 +350,14 @@ fn serve(socket: &str, uid: u32, data_dir: &str) -> Result<(), String> {
         fs::remove_file(path)
             .map_err(|error| format!("failed to remove stale helper socket: {error}"))?;
     }
-    let listener = UnixListener::bind(path)
-        .map_err(|error| format!("failed to bind helper socket: {error}"))?;
+    // 在 bind 前收紧 umask，消除创建后到 chmod 0600 之间的默认权限暴露窗口。
+    let previous_umask = unsafe { libc::umask(0o077) };
+    let bind_result = UnixListener::bind(path);
+    unsafe {
+        libc::umask(previous_umask);
+    }
+    let listener =
+        bind_result.map_err(|error| format!("failed to bind helper socket: {error}"))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|error| format!("failed to set helper socket permissions: {error}"))?;
     let c_path = CString::new(socket.as_bytes())
@@ -408,6 +416,45 @@ fn handle(mut stream: UnixStream, data_dir: &Path) {
     let _ = stream.flush();
 }
 
+/// 判断进程是否已退出（kill(pid, 0) 返回 ESRCH）。
+fn is_process_missing(pid: u32) -> bool {
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// 检查受管内核是否已针对同一配置文件运行，避免 macOS 下重复拉起冲突实例。
+fn is_managed_config_running(core: &Path, config_path: &str) -> bool {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-awwxo", "args="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let core_text = core.to_string_lossy();
+    let managed_arg = format!(" {core_text}");
+    let config_marker = format!("--config-file {config_path}");
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let trimmed = line.trim();
+        let is_core =
+            trimmed.starts_with(core_text.as_ref()) || trimmed.contains(&managed_arg);
+        if !is_core {
+            return false;
+        }
+        match trimmed.find(&config_marker) {
+            Some(pos) => {
+                let rest = &trimmed[pos + config_marker.len()..];
+                rest.is_empty() || rest.starts_with(char::is_whitespace)
+            }
+            None => false,
+        }
+    })
+}
+
 fn start_core_as_root(argv: &[String], data_dir: &Path) -> Response {
     if argv.len() < 4 {
         return Response::failure("invalid start arguments");
@@ -422,6 +469,9 @@ fn start_core_as_root(argv: &[String], data_dir: &Path) -> Response {
     };
     if core != expected_core {
         return Response::failure("core path is outside the managed directory");
+    }
+    if is_managed_config_running(&core, &argv[3]) {
+        return Response::failure("configuration is already running");
     }
 
     // argv 由 start_core_macos 构造：
@@ -462,11 +512,27 @@ fn start_core_as_root(argv: &[String], data_dir: &Path) -> Response {
         .stderr(Stdio::null())
         .spawn()
     {
-        Ok(child) => {
+        Ok(mut child) => {
             let pid = child.id();
+            // 短暂观察是否秒退（例如端口占用、参数或 TUN 初始化失败），避免立刻误报启动成功。
+            let deadline = Instant::now() + START_STABILITY_WINDOW;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let code = status
+                            .code()
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "signal".to_string());
+                        return Response::failure(format!(
+                            "easytier-core exited immediately after launch (code: {code})"
+                        ));
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+                    Err(_) => break,
+                }
+            }
             // helper 长期存活，必须回收内核退出后的 zombie。
             std::thread::spawn(move || {
-                let mut child = child;
                 let _ = child.wait();
             });
             Response::success(Some(pid))
@@ -478,6 +544,10 @@ fn start_core_as_root(argv: &[String], data_dir: &Path) -> Response {
 fn stop_core_as_root(pid: u32, force: bool, data_dir: &Path) -> Response {
     if pid <= 1 {
         return Response::failure("invalid process id");
+    }
+    // 若进程已先一步退出，按幂等成功返回，避免误报「非受管内核」错误。
+    if is_process_missing(pid) {
+        return Response::success(None);
     }
     let expected_core = match managed_core(data_dir) {
         Ok(core) => core,
@@ -492,6 +562,9 @@ fn stop_core_as_root(pid: u32, force: bool, data_dir: &Path) -> Response {
         Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
         Err(error) => return Response::failure(format!("failed to inspect process: {error}")),
     };
+    if command_line.is_empty() && is_process_missing(pid) {
+        return Response::success(None);
+    }
     let core = expected_core.to_string_lossy();
     // 正常二进制内核的 argv[0] 就是受管路径；若内核由解释器包装（脚本/调试构建），
     // argv[0] 会是解释器，受管路径出现在后续参数中，两种形式都认可。
@@ -501,7 +574,18 @@ fn stop_core_as_root(pid: u32, force: bool, data_dir: &Path) -> Response {
     }
     let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
     if unsafe { libc::kill(pid as i32, signal) } != 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return Response::success(None);
+        }
         return Response::failure("failed to signal core process");
+    }
+    // 短暂等待进程实际退出并被回收，避免前端立刻枚举进程时回弹为运行中。
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if is_process_missing(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     Response::success(None)
 }

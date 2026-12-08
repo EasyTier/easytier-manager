@@ -27,7 +27,7 @@ import {
   checkServiceOnWindows,
   getRunningProcesses,
   installServiceOnWindows,
-  killProcess,
+  killProcessDetailed,
   runEasyTierCli,
   runEasyTierCoreWeb,
   runEasyTierWebConsole,
@@ -291,25 +291,25 @@ const stopWeb = async (row: any) => {
     })
     return
   }
-  await killProcess(row.pid, true)
-    .then(() => {
+  try {
+    const res = await killProcessDetailed(row.pid, true)
+    if (res.ok) {
       ElNotification({
         title: t('common.reminder'),
         message: t('easytier.stopSuccess'),
         type: 'success'
       })
-    })
-    .catch(() => {
+    } else {
       ElNotification({
         title: t('common.reminder'),
-        message: t('easytier.stopError'),
+        message: res.error || t('easytier.stopError'),
         type: 'error',
-        duration: 2000
+        duration: 4000
       })
-    })
-    .finally(async () => {
-      await getWebList()
-    })
+    }
+  } finally {
+    await getWebList()
+  }
 }
 const handleCellClick = (row: any) => {
   openPath(row.webUrl)
@@ -676,25 +676,26 @@ const stopConsole = async (row: any) => {
     })
     return
   }
-  await killProcess(row.pid, true)
-    .then(() => {
+  try {
+    // 自建 Web 控制台以普通用户启动，macOS 下不走仅限 easytier-core 的 root helper
+    const res = await killProcessDetailed(row.pid, true, { coreProcess: false })
+    if (res.ok) {
       ElNotification({
         title: t('common.reminder'),
         message: t('easytier.stopSuccess'),
         type: 'success'
       })
-    })
-    .catch(() => {
+    } else {
       ElNotification({
         title: t('common.reminder'),
-        message: t('easytier.stopError'),
+        message: res.error || t('easytier.stopError'),
         type: 'error',
-        duration: 2000
+        duration: 4000
       })
-    })
-    .finally(async () => {
-      await getConsoleList()
-    })
+    }
+  } finally {
+    await getConsoleList()
+  }
 }
 const installConsoleServiceHandle = async (row: any) => {
   info(`安装服务:${JSON.stringify(row)}`)

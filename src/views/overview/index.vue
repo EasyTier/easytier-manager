@@ -7,7 +7,7 @@ import { ContentWrap } from '@/components/ContentWrap'
 import { useI18n } from '@/hooks/web/useI18n'
 import { useEasyTierStore } from '@/store/modules/easytier'
 import {
-  killProcess,
+  killProcessDetailed,
   listRunningCoreInstances,
   normalizeRpcPortal,
   runEasyTierCli,
@@ -45,6 +45,8 @@ const instances = ref<CoreProcessInstance[]>([])
 const cliRoutes = ref<EasyTierCliRoute[]>([])
 /** 路由按配置筛选 */
 const routeFilterConfig = ref('')
+/** 正在停止中的实例 PID 列表，防止重复点击并发触发多次停止。 */
+const stoppingPids = ref<number[]>([])
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
 /**
@@ -428,44 +430,58 @@ const openWorkbenchByConfigName = (configFileName?: string) => {
 }
 
 /**
- * 停止指定实例：点击后立即提示停止中，并在 Windows 校验通过后复用结果避免重复扫描。
+ * 停止指定实例：按 PID 防重入、点击后立即提示停止中，并在 Windows 校验通过后复用结果避免重复扫描。
  */
 const stopInstance = async (inst: CoreProcessInstance) => {
   if (!inst.pid) {
     ElMessage.warning(t('easytier.stopping'))
     return
   }
+  if (stoppingPids.value.includes(inst.pid)) return
+  stoppingPids.value = [...stoppingPids.value, inst.pid]
   const stopNotice = ElNotification({
     title: t('runtime.stoppingTitle'),
     message: t('runtime.stoppingMessage'),
     type: 'info',
     duration: 6000
   })
-  if (isWindows) {
-    try {
-      await requireDirectStop(inst.pid, inst.commandLine)
-    } catch (e) {
-      stopNotice.close()
-      ElMessage.warning(t((e as Error).message))
-      await refreshAll({ manual: true })
-      return
+  try {
+    if (isWindows) {
+      try {
+        await requireDirectStop(inst.pid, inst.commandLine)
+      } catch (e) {
+        stopNotice.close()
+        ElMessage.warning(t((e as Error).message))
+        await refreshAll({ manual: true })
+        return
+      }
     }
-  }
-  const ok = await killProcess(inst.pid, true, { skipWindowsDirectCheck: isWindows })
-  stopNotice.close()
-  if (ok) {
-    ElNotification({
-      title: t('common.reminder'),
-      message: t('common.accessSuccess'),
-      type: 'success',
-      duration: 2000
+    const stopResult = await killProcessDetailed(inst.pid, true, {
+      skipWindowsDirectCheck: isWindows
     })
-    instances.value = instances.value.filter((i) => i.pid !== inst.pid)
-    easyTierStore.removeNetworkStatusCache(inst.configFileName)
-    await sleep(300)
-    await refreshAll({ manual: true, silent: false })
-  } else {
-    ElMessage.error(t('workplace.queryFailed'))
+    stopNotice.close()
+    if (stopResult.ok) {
+      ElNotification({
+        title: t('common.reminder'),
+        message: t('common.accessSuccess'),
+        type: 'success',
+        duration: 2000
+      })
+      instances.value = instances.value.filter((i) => i.pid !== inst.pid)
+      easyTierStore.removeNetworkStatusCache(inst.configFileName)
+      await sleep(300)
+      await refreshAll({ manual: true, silent: false })
+    } else {
+      ElNotification({
+        title: t('common.reminder'),
+        message: stopResult.error || t('easytier.stopError'),
+        type: 'error',
+        duration: 5000
+      })
+      await refreshAll({ manual: true, silent: false })
+    }
+  } finally {
+    stoppingPids.value = stoppingPids.value.filter((pid) => pid !== inst.pid)
   }
 }
 
@@ -591,7 +607,10 @@ onDeactivated(() => {
                     type="danger"
                     size="small"
                     plain
-                    :disabled="isWindows && card.runMode !== 'direct'"
+                    :loading="stoppingPids.includes(card.pid)"
+                    :disabled="
+                      (isWindows && card.runMode !== 'direct') || stoppingPids.includes(card.pid)
+                    "
                     @click="stopInstance(card)"
                   >
                     {{ t('easytier.stop') }}

@@ -6,7 +6,7 @@ import {
   requireDirectStart,
   requireDirectStop
 } from '@/utils/windowsRuntime'
-import type { RunMode } from '@/utils/windowsRuntimeModel'
+import type { RunMode, WindowsSnapshot } from '@/utils/windowsRuntimeModel'
 import { CodeEditor } from '@/components/CodeEditor'
 import { ContentWrap } from '@/components/ContentWrap'
 import { Descriptions, DescriptionsSchema } from '@/components/Descriptions'
@@ -21,7 +21,7 @@ import {
   checkRouteOnWindows,
   executeCmd,
   getRunningProcesses,
-  killProcess,
+  killProcessDetailed,
   listRunningCoreInstances,
   normalizeRpcPortal,
   replaceLastWithZero,
@@ -68,7 +68,8 @@ const isStarting = ref(false)
 const isStopping = ref(false)
 const isInitializing = ref(false)
 const logData = ref('')
-const disabledAutoMetricAdapter = ref<string | null>(null)
+// 按配置名记录启动前被关闭自动跃点的网卡，避免多配置切换时停止 B 配置误恢复 A 配置的网卡
+const disabledAutoMetricAdapters = ref<Record<string, string>>({})
 const MonacoEditRef = ref()
 const wordWrap = ref('off')
 const nodeInfo = ref<any>({})
@@ -101,10 +102,11 @@ const currentNodeKey = ref<RunningItem>({
 const currentConfigCache = ref<EasyTierConfig | null>(null)
 const isWindows = getOsType() === 'windows'
 const runMode = ref<RunMode>('unknown')
-const refreshRunMode = async () => {
+/** 刷新当前选中配置在 Windows 下的运行方式，可选复用已采集快照避免重复扫描。 */
+const refreshRunMode = async (existingSnapshot?: WindowsSnapshot) => {
   if (isWindows && currentNodeKey.value.fileName) {
     const selected = currentNodeKey.value.fileName
-    const state = await getWindowsConfigRuntime(selected)
+    const state = await getWindowsConfigRuntime(selected, existingSnapshot)
     if (selected === currentNodeKey.value.fileName) runMode.value = state.mode
   }
 }
@@ -831,15 +833,18 @@ const getPeerInfo = async () => {
   }
 }
 /**
- * 同步运行列表：优先扫描全部 core 实例（按 commandLine 识别配置）
- * 兼容旧调用传入 getRunningProcesses 结果
+ * 同步运行列表：优先扫描全部 core 实例（按 commandLine 识别配置）。
+ * Windows 下在单次快照内同时计算当前配置 runMode 与全量实例列表，避免双次 PowerShell CIM 扫描。
  */
-const updateRunningList = async (res?: any) => {
-  await refreshRunMode()
+const updateRunningList = async (res?: any, existingSnapshot?: WindowsSnapshot) => {
   // 优先使用全量实例扫描，避免多开时只查到当前配置
   if (!res) {
     try {
-      const instances = await listRunningCoreInstances()
+      const snapshot = isWindows ? existingSnapshot || (await queryWindowsSnapshot()) : undefined
+      await refreshRunMode(snapshot)
+      const instances = await listRunningCoreInstances(
+        snapshot ? { windowsSnapshot: snapshot } : undefined
+      )
       const newList: RunningItem[] = instances.map((item) => ({
         configFileName: item.configFileName,
         fileName: item.fileName,
@@ -864,6 +869,8 @@ const updateRunningList = async (res?: any) => {
       error(`扫描运行实例失败，回退旧逻辑: ${String(e)}`)
       res = await getRunningProcesses(currentNodeKey.value.fileName!)
     }
+  } else {
+    await refreshRunMode(existingSnapshot)
   }
   // 构建新的列表，然后一次性替换，避免先清空导致 runningTag 短暂为 false
   const newList: RunningItem[] = []
@@ -903,150 +910,181 @@ const applyPendingWorkbenchConfig = () => {
   currentConfigCache.value = null
   return true
 }
+/** 恢复指定配置在启动前关闭的网卡自动跃点。 */
+const restoreAutoMetricForConfig = async (configFileName?: string) => {
+  if (!configFileName) return
+  const adapterName = disabledAutoMetricAdapters.value[configFileName]
+  if (!adapterName) return
+  try {
+    await enableAutoMetric(adapterName)
+    delete disabledAutoMetricAdapters.value[configFileName]
+  } catch (e) {
+    error(`恢复自动跃点失败(${configFileName}):${String(e)}`)
+  }
+}
+
 /** 启动当前选中的配置，并在手动触发时立即给出初始进度通知。 */
 const startAction = async (automatic: boolean | MouseEvent = false) => {
-  // macOS 下同样需要防重入：并发启动会重复触发 root helper 授权框
-  // if (isStarting.value) return
-  // if (isWindows) isStarting.value = true
+  // 全平台统一防重入：避免并发启动在 macOS 上重复触发 root helper 授权框或在 Windows 上重复拉起内核
   if (isStarting.value || isStopping.value) return
+  const targetConfig: RunningItem = { ...currentNodeKey.value }
+  const targetFileName =
+    targetConfig.fileName ||
+    (targetConfig.configFileName ? `${targetConfig.configFileName}.toml` : '')
+  if (!targetConfig.configFileName || !targetFileName) {
+    if (automatic !== true) {
+      ElMessage.warning('请先选择配置')
+    }
+    return
+  }
+
   const auto = automatic === true
   isStarting.value = true
   let startNotice: NotificationHandle | null = null
   let notifiedExitRoute = false
+  let disabledMetricByThisRun = false
 
-  // 手动点击时立即弹出初始通知，避免在 Windows 状态扫描或读配置期间出现无反馈空白
-  if (!auto) {
-    notifiedExitRoute = Boolean(isWindows && currentConfigCache.value?.config_exit_nodes_route)
-    startNotice = ElNotification({
-      title: t('runtime.startingTitle'),
-      message: notifiedExitRoute
-        ? t('runtime.startingWithRouteMessage')
-        : t('runtime.startingMessage'),
-      type: 'info',
-      duration: notifiedExitRoute ? 10000 : 6000
-    })
-  }
-
-  if (isWindows) {
-    try {
-      await requireDirectStart(currentNodeKey.value.fileName!, auto)
-    } catch (e) {
-      startNotice?.close()
-      ElMessage.warning(t((e as Error).message))
-      isStarting.value = false
-      await refreshRunMode()
-      return
-    }
-  }
-  info(`开始运行配置:${currentNodeKey.value.fileName!}`)
-
-  const currentConfig = await getCurrentConfig()
-  const needsExitRoute = Boolean(isWindows && currentConfig?.config_exit_nodes_route)
-
-  // 自动启动校验通过后再弹提示，或当未命中缓存但配置开启出口路由时升级为 10 秒提示
-  if (!startNotice) {
-    startNotice = ElNotification({
-      title: t('runtime.startingTitle'),
-      message: needsExitRoute
-        ? t('runtime.startingWithRouteMessage')
-        : t('runtime.startingMessage'),
-      type: 'info',
-      duration: needsExitRoute ? 10000 : 6000
-    })
-  } else if (needsExitRoute && !notifiedExitRoute) {
-    startNotice.close()
-    startNotice = ElNotification({
-      title: t('runtime.startingTitle'),
-      message: t('runtime.startingWithRouteMessage'),
-      type: 'info',
-      duration: 10000
-    })
-  }
-
-  // 清空日志与自动跃点调整各自独立捕获，防止局部异常跳过启动或初始通知
-  if (currentConfig?.clear_log_on_run) {
-    try {
-      await clearETLogs(currentNodeKey.value.configFileName)
-      info(`已清空日志: ${currentNodeKey.value.configFileName}`)
-    } catch (e) {
-      error(`运行前清空日志失败:${String(e)}`)
-    }
-  }
-
-  if (needsExitRoute) {
-    try {
-      const adapterName = await getActiveNetworkAdapter()
-      if (adapterName) {
-        const disabled = await disableAutoMetric(adapterName)
-        if (disabled) {
-          disabledAutoMetricAdapter.value = adapterName
-        }
-      }
-    } catch (e) {
-      error(`启动前关闭自动跃点失败:${String(e)}`)
-    }
-  }
-
-  await runEasyTierCore(currentNodeKey.value.fileName!, auto, {
-    skipWindowsDirectCheck: isWindows
-  })
-    .then(async (res) => {
-      if (res === 403 || res?.code === 403) {
-        const detail = typeof res === 'object' && res ? res.msg : undefined
-        const isRuntime = typeof res === 'object' && res && res.source === 'runtime'
-        throw new Error(
-          isWindows && detail?.startsWith('runtime.')
-            ? t(detail)
-            : isRuntime
-              ? detail || '内核启动失败'
-              : detail
-                ? `配置校验失败：${detail}`
-                : '内核启动失败'
-        )
-      }
-      // info(`运行配置结果:${JSON.stringify(res)}`)
-      easyTierStore.stopSetRoute = false
-      // 启动成功：递增轮询世代，使旧循环失效后由新数据周期接管
-      bumpLoopsGeneration()
-      await updateRunningList()
-      easyTierStore.setStopLoop(false)
-      easyTierStore.setP2pNotify(true)
-      easyTierStore.setLastRunConfigName(currentNodeKey.value)
-      // 暂时不再自动展开
-      // descriptionCollapse.value = true
-      trayStore.setTrayTooltip('当前运行配置：' + currentNodeKey.value.configFileName)
-    })
-    .catch(async (e: any) => {
-      startNotice?.close()
-      isStarting.value = false
-      ElMessageBox({
-        title: '哦豁，出错啦',
-        message:
-          e?.message || '运行当前配置出错，请在设置检查是否有核心程序，或核心程序是否有可执行权限',
-        type: 'error',
-        draggable: true,
-        confirmButtonText: t('common.ok')
+  try {
+    // 手动点击时立即弹出初始通知，避免在 Windows 状态扫描或读配置期间出现无反馈空白
+    if (!auto) {
+      notifiedExitRoute = Boolean(isWindows && currentConfigCache.value?.config_exit_nodes_route)
+      startNotice = ElNotification({
+        title: t('runtime.startingTitle'),
+        message: notifiedExitRoute
+          ? t('runtime.startingWithRouteMessage')
+          : t('runtime.startingMessage'),
+        type: 'info',
+        duration: notifiedExitRoute ? 10000 : 6000
       })
-      if (disabledAutoMetricAdapter.value) {
-        try {
-          await enableAutoMetric(disabledAutoMetricAdapter.value)
-          disabledAutoMetricAdapter.value = null
-        } catch (e) {
-          error(`启动失败后恢复自动跃点失败:${String(e)}`)
-        }
+    }
+
+    if (isWindows) {
+      try {
+        await requireDirectStart(targetFileName, auto)
+      } catch (e) {
+        startNotice?.close()
+        ElMessage.warning(t((e as Error).message))
+        await refreshRunMode()
+        return
       }
+    }
+    info(`开始运行配置:${targetFileName}`)
+
+    const currentConfig = await getCurrentConfig()
+    const needsExitRoute = Boolean(isWindows && currentConfig?.config_exit_nodes_route)
+
+    // 自动启动校验通过后再弹提示，或当未命中缓存但配置开启出口路由时升级为 10 秒提示
+    if (!startNotice) {
+      startNotice = ElNotification({
+        title: t('runtime.startingTitle'),
+        message: needsExitRoute
+          ? t('runtime.startingWithRouteMessage')
+          : t('runtime.startingMessage'),
+        type: 'info',
+        duration: needsExitRoute ? 10000 : 6000
+      })
+    } else if (needsExitRoute && !notifiedExitRoute) {
+      startNotice.close()
+      startNotice = ElNotification({
+        title: t('runtime.startingTitle'),
+        message: t('runtime.startingWithRouteMessage'),
+        type: 'info',
+        duration: 10000
+      })
+    }
+
+    // 清空日志与自动跃点调整各自独立捕获，防止局部异常跳过启动或初始通知
+    if (currentConfig?.clear_log_on_run) {
+      try {
+        await clearETLogs(targetConfig.configFileName)
+        info(`已清空日志: ${targetConfig.configFileName}`)
+      } catch (e) {
+        error(`运行前清空日志失败:${String(e)}`)
+      }
+    }
+
+    if (needsExitRoute) {
+      try {
+        const adapterName = await getActiveNetworkAdapter()
+        if (adapterName) {
+          const disabled = await disableAutoMetric(adapterName)
+          if (disabled) {
+            disabledAutoMetricAdapters.value[targetConfig.configFileName] = adapterName
+            disabledMetricByThisRun = true
+          }
+        }
+      } catch (e) {
+        error(`启动前关闭自动跃点失败:${String(e)}`)
+      }
+    }
+
+    const res = await runEasyTierCore(targetFileName, auto, {
+      skipWindowsDirectCheck: isWindows
     })
-    .finally(() => {
-      isStarting.value = false
-      currentNodeKeyChange()
+    if (res === 403 || res?.code === 403) {
+      const detail = typeof res === 'object' && res ? res.msg : undefined
+      const isRuntime = typeof res === 'object' && res && res.source === 'runtime'
+      throw new Error(
+        isWindows && detail?.startsWith('runtime.')
+          ? t(detail)
+          : isRuntime
+            ? detail || '内核启动失败'
+            : detail
+              ? `配置校验失败：${detail}`
+              : '内核启动失败'
+      )
+    }
+
+    easyTierStore.stopSetRoute = false
+    easyTierStore.setErrRunNotify(true)
+    easyTierStore.setP2pNotify(true)
+    easyTierStore.setLastRunConfigName(targetConfig)
+    trayStore.setTrayTooltip('当前运行配置：' + targetConfig.configFileName)
+
+    // 启动成功后刷新一次运行列表；将扫描异常独立隔离，避免内核已启动却误报启动失败或误恢复跃点
+    bumpLoopsGeneration()
+    const generation = nodeInfoGeneration
+    try {
+      await updateRunningList()
+    } catch (e) {
+      error(`启动后刷新运行状态失败:${String(e)}`)
+    }
+    if (!workbenchActive || generation !== nodeInfoGeneration) return
+    if (currentNodeKey.value.configFileName === targetConfig.configFileName) {
+      easyTierStore.setStopLoop(false)
+      getNodeInfo()
+      getPeerInfo()
+    }
+  } catch (e: any) {
+    startNotice?.close()
+    ElMessageBox({
+      title: '哦豁，出错啦',
+      message:
+        e?.message || '运行当前配置出错，请在设置检查是否有核心程序，或核心程序是否有可执行权限',
+      type: 'error',
+      draggable: true,
+      confirmButtonText: t('common.ok')
     })
+    if (disabledMetricByThisRun) {
+      await restoreAutoMetricForConfig(targetConfig.configFileName)
+    }
+    await refreshRunMode().catch(() => undefined)
+  } finally {
+    isStarting.value = false
+  }
 }
 
 /** 停止当前选中的配置：立即提示进度，并在 Windows 下复用单次快照校验以减少等待。 */
 const stopAction = async () => {
   if (isStopping.value || isStarting.value) return
+  const targetConfig: RunningItem = { ...currentNodeKey.value }
+  const targetFileName =
+    targetConfig.fileName ||
+    (targetConfig.configFileName ? `${targetConfig.configFileName}.toml` : '')
+  if (!targetConfig.configFileName || !targetFileName) return
+
   isStopping.value = true
-  info(`停止运行配置:${currentNodeKey.value.configFileName}`)
+  info(`停止运行配置:${targetConfig.configFileName}`)
 
   const stopNotice = ElNotification({
     title: t('runtime.stoppingTitle'),
@@ -1056,28 +1094,31 @@ const stopAction = async () => {
   })
 
   try {
-    // 停止：递增轮询世代，旧循环与在途 CLI 结果立即失效
-    bumpLoopsGeneration()
-    let item = easyTierStore.getRunningItem(currentNodeKey.value.configFileName)
-    let windowsSnapshot: Awaited<ReturnType<typeof queryWindowsSnapshot>> | undefined
+    let item = easyTierStore.getRunningItem(targetConfig.configFileName)
+    let windowsSnapshot: WindowsSnapshot | undefined
     if (isWindows) {
       windowsSnapshot = await queryWindowsSnapshot()
-      const state = await getWindowsConfigRuntime(currentNodeKey.value.fileName!, windowsSnapshot)
+      const state = await getWindowsConfigRuntime(targetFileName, windowsSnapshot)
       runMode.value = state.mode
-      if (state.mode !== 'direct') {
+      if (state.mode === 'stopped') {
+        // 进程已自行退出时按未运行清理状态，不再误报 runtime.unknownBlocked
+        item = undefined
+      } else if (state.mode !== 'direct') {
         stopNotice.close()
         ElMessage.warning(
           t(state.mode === 'service' ? 'runtime.manageService' : 'runtime.unknownBlocked')
         )
         return
-      }
-      const process = state.processes[0]
-      item = {
-        ...currentNodeKey.value,
-        pid: process.pid,
-        commandLine: process.commandLine || undefined
+      } else {
+        const process = state.processes[0]
+        item = {
+          ...targetConfig,
+          pid: process.pid,
+          commandLine: process.commandLine || undefined
+        }
       }
     }
+
     if (item && item.pid) {
       if (isWindows) {
         try {
@@ -1089,10 +1130,18 @@ const stopAction = async () => {
           return
         }
       }
-      const res = await killProcess(item.pid, true, { skipWindowsDirectCheck: isWindows })
-      if (res) {
+      // 校验通过后再递增轮询世代，避免被安全守卫拦截时误停服务模式的只读轮询
+      bumpLoopsGeneration()
+      const stopResult = await killProcessDetailed(item.pid, true, {
+        skipWindowsDirectCheck: isWindows
+      })
+      if (stopResult.ok) {
         easyTierStore.setStopLoop(true)
-        await reset()
+        // 给系统短暂时间回收进程表，减少立即扫描读到残留 PID 的竞态
+        await sleep(isMacos ? 100 : 200)
+        await reset(targetConfig.configFileName)
+        await restoreAutoMetricForConfig(targetConfig.configFileName)
+        trayStore.setTrayTooltip(undefined)
         stopNotice.close()
         ElNotification({
           title: t('common.reminder'),
@@ -1100,10 +1149,42 @@ const stopAction = async () => {
           type: 'success',
           duration: 2000
         })
+      } else {
+        stopNotice.close()
+        ElNotification({
+          title: t('common.reminder'),
+          message: stopResult.error || t('easytier.stopError'),
+          type: 'error',
+          duration: 5000
+        })
+        // 停止失败时重新同步状态：若进程仍在运行则恢复轮询，避免界面停死
+        try {
+          const running = await updateRunningList()
+          const stillRunning = running.some(
+            (runningItem: RunningItem) => runningItem.configFileName === targetConfig.configFileName
+          )
+          if (
+            stillRunning &&
+            workbenchActive &&
+            currentNodeKey.value.configFileName === targetConfig.configFileName
+          ) {
+            easyTierStore.setStopLoop(false)
+            getNodeInfo()
+            getPeerInfo()
+          }
+        } catch (e) {
+          error(`停止失败后刷新运行状态失败:${String(e)}`)
+        }
       }
     } else {
-      easyTierStore.removeRunningList(currentNodeKey.value.configFileName)
-      await updateRunningList()
+      bumpLoopsGeneration()
+      easyTierStore.setStopLoop(true)
+      easyTierStore.removeRunningList(targetConfig.configFileName)
+      await updateRunningList(undefined, windowsSnapshot).catch((e) => {
+        error(`刷新未运行配置状态失败:${String(e)}`)
+      })
+      await restoreAutoMetricForConfig(targetConfig.configFileName)
+      trayStore.setTrayTooltip(undefined)
       stopNotice.close()
       ElNotification({
         title: t('common.reminder'),
@@ -1112,23 +1193,19 @@ const stopAction = async () => {
         duration: 2000
       })
     }
-
-    if (disabledAutoMetricAdapter.value) {
-      try {
-        await enableAutoMetric(disabledAutoMetricAdapter.value)
-        disabledAutoMetricAdapter.value = null
-      } catch (e) {
-        error(`停止后恢复自动跃点失败:${String(e)}`)
-      }
-    }
-
-    trayStore.setTrayTooltip(undefined)
-    easyTierStore.setStopLoop(true)
+  } catch (e: any) {
+    stopNotice.close()
+    ElNotification({
+      title: t('common.reminder'),
+      message: e?.message || t('easytier.stopError'),
+      type: 'error',
+      duration: 5000
+    })
   } finally {
     isStopping.value = false
   }
 }
-const reset = async () => {
+const reset = async (configFileName = currentNodeKey.value.configFileName) => {
   nodeInfo.value = {}
   peerInfo.value.length = 0
   descriptionCollapse.value = false
@@ -1136,8 +1213,8 @@ const reset = async () => {
   easyTierStore.cachedNodeInfo = {}
   easyTierStore.cachedPeerInfo = []
   // 已停止的配置不再有效，同步移除其多网络缓存，避免后续恢复到过期状态
-  easyTierStore.removeNetworkStatusCache(currentNodeKey.value.configFileName)
-  easyTierStore.removeRunningList(currentNodeKey.value.configFileName)
+  easyTierStore.removeNetworkStatusCache(configFileName)
+  easyTierStore.removeRunningList(configFileName)
   await updateRunningList()
 }
 async function getLog() {
@@ -1386,6 +1463,7 @@ onDeactivated(() => {
                 placeholder="请选择配置"
                 style="width: 180px"
                 value-key="configFileName"
+                :disabled="isStarting || isStopping"
                 @change="currentNodeKeyChange"
               >
                 <ElOption

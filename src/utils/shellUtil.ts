@@ -4,6 +4,7 @@ import {
   requireDirectStart,
   requireDirectStop
 } from './windowsRuntime'
+import type { WindowsSnapshot } from './windowsRuntimeModel'
 import { CONFIG_PATH, NSSM_NAME } from '@/constants/easytier'
 import { invoke } from '@tauri-apps/api/core'
 import { join } from '@tauri-apps/api/path'
@@ -313,10 +314,13 @@ export async function runEasyTierCore(
     if (!options?.skipWindowsDirectCheck && (await getPlatform()) === 'windows') {
       await requireDirectStart(configFileName, automatic)
     }
-    const res = await invoke('run_command', {
+    const res = await invoke<string>('run_command', {
       program,
       args
     })
+    if (typeof res === 'string' && res.startsWith('Error:')) {
+      throw new Error(res)
+    }
     info(`运行结果：${res}`)
     return res
   } catch (e) {
@@ -348,10 +352,13 @@ export async function runEasyTierCoreWeb(
     if (options?.configDir) {
       args.push('--config-dir', options.configDir)
     }
-    const res = await invoke('run_command', {
+    const res = await invoke<string>('run_command', {
       program,
       args
     })
+    if (typeof res === 'string' && res.startsWith('Error:')) {
+      throw new Error(res)
+    }
     info(`运行结果：${res}`)
     return res
   } catch (e) {
@@ -433,10 +440,13 @@ export function argsToCommandString(args: string[]): string {
 // 运行自建 Web 控制台（easytier-web / easytier-web-embed）
 export async function runEasyTierWebConsole(programPath: string, args: string[]): Promise<any> {
   try {
-    const res = await invoke('run_command', {
+    const res = await invoke<string>('run_command', {
       program: programPath,
       args
     })
+    if (typeof res === 'string' && res.startsWith('Error:')) {
+      throw new Error(res)
+    }
     info(`运行结果：${res}`)
     return res
   } catch (e) {
@@ -485,6 +495,48 @@ export async function runCmd(args: string[]): Promise<any> {
 }
 
 /**
+ * 根据 PID 终止进程并返回详细结果。
+ * macOS 下受管内核（coreProcess !== false）通过常驻 root helper 停止，
+ * 普通用户启动的非内核进程（如 easytier-web）直接通过 kill 终止。
+ */
+export async function killProcessDetailed(
+  pid: number,
+  force: boolean = true,
+  options?: { skipWindowsDirectCheck?: boolean; coreProcess?: boolean }
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const platform = await getPlatform()
+    // Windows 使用 taskkill 命令；若调用方刚完成直接停止校验则可复用结果
+    if (platform === 'windows') {
+      if (!options?.skipWindowsDirectCheck) {
+        await requireDirectStop(pid, undefined, false)
+      }
+      const args = force ? ['/F', '/PID', pid.toString()] : ['/PID', pid.toString()]
+      const result = await Command.create('taskkill', args, { encoding: 'gbk' }).execute()
+      if (result.code !== 0) {
+        const detail =
+          (result.stderr || result.stdout || '').trim() || `taskkill 退出码 ${result.code}`
+        error(`终止进程 ${pid} 失败:${detail}`)
+        return { ok: false, error: detail }
+      }
+      debug(`强制终止进程 ${result}`)
+    } else if (platform === 'macos' && options?.coreProcess !== false) {
+      await invoke('stop_core_macos', { pid, force })
+    } else {
+      const signal = force ? '-9' : '-15' // SIGKILL vs SIGTERM
+      const result = await executeCmd('kill', [signal, pid.toString()])
+      debug(`强制终止进程 ${result}`)
+    }
+    info(`进程 ${pid} 已终止`)
+    return { ok: true }
+  } catch (e: any) {
+    const detail = e instanceof Error ? e.message : String(e)
+    error(`终止进程 ${pid} 失败:${detail}`)
+    return { ok: false, error: detail }
+  }
+}
+
+/**
  * 根据PID终止进程
  * @param pid 进程ID
  * @param force 是否强制终止 (默认false)
@@ -502,41 +554,40 @@ export async function runCmd(args: string[]): Promise<any> {
 export async function killProcess(
   pid: number,
   force: boolean = true,
-  options?: { skipWindowsDirectCheck?: boolean }
+  options?: { skipWindowsDirectCheck?: boolean; coreProcess?: boolean }
 ): Promise<boolean> {
-  try {
-    const platform = await getPlatform()
-    // Windows 使用 taskkill 命令；若调用方刚完成直接停止校验则可复用结果
-    if (platform === 'windows') {
-      if (!options?.skipWindowsDirectCheck) {
-        await requireDirectStop(pid, undefined, false)
-      }
-      const args = force ? ['/F', '/PID', pid.toString()] : ['/PID', pid.toString()]
-      const result = await Command.create('taskkill', args, { encoding: 'gbk' }).execute()
-      if (result.code !== 0) return false
-      debug(`强制终止进程 ${result}`)
-    }
-    if (platform === 'macos') {
-      await invoke('stop_core_macos', { pid, force })
-    } else if (platform !== 'windows') {
-      const signal = force ? '-9' : '-15' // SIGKILL vs SIGTERM
-      const result = await executeCmd('kill', [signal, pid.toString()])
-      debug(`强制终止进程 ${result}`)
-    }
-    info(`进程 ${pid} 已终止`)
-    return true
-  } catch (e: any) {
-    error(`终止进程 ${pid} 失败:${e}`)
-    return false
-  }
+  const result = await killProcessDetailed(pid, force, options)
+  return result.ok
 }
 
-// 停止所有节点
+/** 停止所有正在运行的 easytier-core 节点；Windows 下若存在服务模式进程则给出明确提示。 */
 export async function stopAllNodes() {
+  const platform = await getPlatform()
+  if (platform === 'windows') {
+    const snapshot = await queryWindowsSnapshot()
+    if (!snapshot.processesKnown || !snapshot.servicesKnown) {
+      throw new Error('无法确认当前内核运行方式，请稍后重试')
+    }
+    const cores = snapshot.processes.filter((p) => p.name.toLowerCase() === 'easytier-core.exe')
+    const serviceCores = cores.filter((p) => classifyProcess(snapshot, p) === 'service')
+    if (serviceCores.length > 0) {
+      throw new Error('检测到正在运行的 Windows 服务模式内核，请先在配置页停止对应服务后再继续')
+    }
+    for (const proc of cores) {
+      await requireDirectStop(proc.pid, proc.commandLine || undefined, true, snapshot)
+      const res = await killProcessDetailed(proc.pid, true, { skipWindowsDirectCheck: true })
+      if (!res.ok) {
+        throw new Error(`停止节点 ${proc.pid} 失败${res.error ? `：${res.error}` : ''}`)
+      }
+    }
+    return
+  }
+
   const processList = await getRunningProcesses('easytier-core')
   for (const process of processList) {
-    if (!(await killProcess(process.pid))) {
-      throw new Error(`停止节点 ${process.pid} 失败`)
+    const res = await killProcessDetailed(process.pid, true)
+    if (!res.ok) {
+      throw new Error(`停止节点 ${process.pid} 失败${res.error ? `：${res.error}` : ''}`)
     }
   }
 }
@@ -562,11 +613,14 @@ export const testWMIC = async () => {
 }
 
 /**
- * 列出所有正在运行的 easytier-core 实例（按 commandLine 识别配置）
+ * 列出所有正在运行的 easytier-core 实例（按 commandLine 识别配置）。
+ * Windows 下可选复用调用方已采集的 WindowsSnapshot，避免重复执行 PowerShell CIM 扫描。
  */
-export async function listRunningCoreInstances(): Promise<CoreProcessInstance[]> {
+export async function listRunningCoreInstances(options?: {
+  windowsSnapshot?: WindowsSnapshot
+}): Promise<CoreProcessInstance[]> {
   const windows = (await getPlatform()) === 'windows'
-  const snapshot = windows ? await queryWindowsSnapshot() : undefined
+  const snapshot = windows ? options?.windowsSnapshot || (await queryWindowsSnapshot()) : undefined
   if (snapshot && !snapshot.processesKnown) throw new Error('runtime.unknownBlocked')
   const processes = snapshot
     ? snapshot.processes.filter((p) => p.name.toLowerCase() === 'easytier-core.exe')

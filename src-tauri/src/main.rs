@@ -9,10 +9,13 @@ fn main() {
         // 父进程立即退出，避免 helper 随授权上下文一起被回收。
         if let Some(index) = args.iter().position(|arg| arg == "--macos-helper-spawn") {
             let socket = args.get(index + 1).cloned().unwrap_or_default();
-            let uid = args
+            let Some(uid) = args
                 .get(index + 2)
                 .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(0);
+            else {
+                eprintln!("invalid macOS helper spawn uid");
+                return;
+            };
             let data_dir = args.get(index + 3).cloned().unwrap_or_default();
             app_lib::spawn_macos_helper(&socket, uid, &data_dir);
             return;
@@ -20,10 +23,13 @@ fn main() {
         // helper 自身的常驻服务模式。
         if let Some(index) = args.iter().position(|arg| arg == "--macos-helper") {
             let socket = args.get(index + 1).cloned().unwrap_or_default();
-            let uid = args
+            let Some(uid) = args
                 .get(index + 2)
                 .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(0);
+            else {
+                eprintln!("invalid macOS helper uid");
+                return;
+            };
             let data_dir = args.get(index + 3).cloned().unwrap_or_default();
             app_lib::run_macos_helper(&socket, uid, &data_dir);
             return;
